@@ -1,12 +1,18 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+import json
+import os
+import re
+import time
+from dataclasses import dataclass, field
 from typing import Any, Callable
 
+import numpy as np
 import pandas as pd
 
+
 # ---------------------------------------------------------------------------
-# Revised Human-in-the-Loop Multi-Gate Causal & Temporal GNN Pipeline
+# Core Output & Report Dataclasses
 # ---------------------------------------------------------------------------
 @dataclass
 class VariableExtractionReport:
@@ -52,6 +58,205 @@ class ProxyAvailabilityReport:
     llm_used: bool
 
 
+@dataclass
+class WorkflowResult:
+    claim: dict[str, Any] = field(default_factory=dict)
+    catalog_df: pd.DataFrame = field(default_factory=pd.DataFrame)
+    indicators: pd.DataFrame = field(default_factory=pd.DataFrame)
+    timeseries: pd.DataFrame = field(default_factory=pd.DataFrame)
+    provenance_df: pd.DataFrame = field(default_factory=pd.DataFrame)
+    diagnostics_df: pd.DataFrame = field(default_factory=pd.DataFrame)
+    dot_graph: str = ""
+    step_graph_dot: str = ""
+    graph_edges: list[tuple[str, str, str]] = field(default_factory=list)
+    node_names: list[str] = field(default_factory=list)
+    metrics: dict[str, Any] = field(default_factory=dict)
+    shap_df: pd.DataFrame = field(default_factory=pd.DataFrame)
+    edge_xai_df: pd.DataFrame = field(default_factory=pd.DataFrame)
+    sensitivity_df: pd.DataFrame = field(default_factory=pd.DataFrame)
+    scope_summary: dict[str, Any] = field(default_factory=dict)
+    summary: str = ""
+    data_source_note: str = ""
+    llm_used: bool = False
+
+
+# ---------------------------------------------------------------------------
+# Helper & Upstream Functions (Replace placeholders with your implementations)
+# ---------------------------------------------------------------------------
+def _extract_keywords(text: str) -> list[str]:
+    tokens = re.findall(r"[A-Za-z0-9_]+", text.lower())
+    stop = {
+        "the", "and", "for", "with", "from", "that", "this", "what", "when",
+        "where", "which", "does", "into", "about", "how", "are", "is", "of",
+        "to", "in", "on", "by", "an", "a",
+    }
+    seen: list[str] = []
+    for tok in tokens:
+        if len(tok) > 2 and tok not in stop and tok not in seen:
+            seen.append(tok)
+    return seen
+
+
+def _slug_node(label: str, fallback: str, used_ids: set[str]) -> str:
+    base = re.sub(r"[^A-Za-z0-9_]", "_", label.strip())
+    base = re.sub(r"_+", "_", base).strip("_")
+    if not base or base[0].isdigit():
+        base = f"{fallback}_{base}" if base else fallback
+    candidate = base
+    idx = 2
+    while candidate in used_ids:
+        candidate = f"{base}_{idx}"
+        idx += 1
+    used_ids.add(candidate)
+    return candidate
+
+
+def _call_gemini_json(prompt: str) -> tuple[dict[str, Any] | None, bool]:
+    # TODO: Wire to your Gemini client if desired
+    return None, False
+
+
+def _call_gemini_text(prompt: str) -> tuple[str | None, bool]:
+    # TODO: Wire to your Gemini client if desired
+    return None, False
+
+
+def parse_claim(question: str) -> tuple[dict[str, Any], bool]:
+    # TODO: Replace with your claim parser
+    kws = _extract_keywords(question)
+    treatment = kws[0].title() if kws else "Influencing Factor"
+    outcome = kws[1].title() if len(kws) > 1 else "Depending Outcome"
+    return (
+        {
+            "treatment": treatment,
+            "outcome": outcome,
+            "influencing_variable": treatment,
+            "depending_variable": outcome,
+            "region": "WLD",
+            "horizon": "Monthly",
+            "search_terms": kws[:6],
+        },
+        False,
+    )
+
+
+def discover_catalog_candidates(claim: dict[str, Any]) -> tuple[list[dict[str, Any]], pd.DataFrame]:
+    # TODO: Replace with real catalog discovery
+    return [], pd.DataFrame()
+
+
+def verify_accessible_catalog_candidates(
+    claim: dict[str, Any],
+    candidates: list[dict[str, Any]],
+    max_checks: int | None = None,
+    max_seconds: float | None = None,
+) -> tuple[list[dict[str, Any]], pd.DataFrame]:
+    # TODO: Replace with real accessibility checks
+    return candidates, pd.DataFrame()
+
+
+def search_for_indicators(
+    node_specs: list[dict[str, Any]],
+    claim: dict[str, Any],
+    stage1_cands: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], pd.DataFrame]:
+    # TODO: Replace with real indicator search
+    return list(stage1_cands), pd.DataFrame()
+
+
+def _enrich_candidate_metadata(candidate: dict[str, Any], claim: dict[str, Any]) -> dict[str, Any]:
+    return dict(candidate)
+
+
+def _score_metadata_association(
+    label: str,
+    role: str,
+    candidate: dict[str, Any],
+    claim: dict[str, Any],
+    used_keys: set[tuple[str, str]],
+) -> tuple[float, str]:
+    return 0.0, "no metadata proxy match"
+
+
+def _build_column_mapping_record(
+    spec: dict[str, Any],
+    candidate: dict[str, Any] | None = None,
+    match_method: str = "no faithful metadata proxy",
+    match_score: float = 0.0,
+) -> dict[str, Any]:
+    return {
+        "prompt_variable": spec.get("label", ""),
+        "role": spec.get("role", ""),
+        "dataset_source": (candidate or {}).get("source", "None"),
+        "dataset_column_id": (candidate or {}).get("id", "None"),
+        "dataset_indicator_title": (candidate or {}).get("title", ""),
+        "cohort_region": spec.get("effective_region", "Unavailable"),
+        "match_method": match_method,
+        "match_score": match_score,
+    }
+
+
+def fetch_and_align_data(
+    claim: dict[str, Any],
+    node_specs: list[dict[str, Any]],
+    candidates: list[dict[str, Any]],
+) -> tuple[Any, pd.DataFrame, pd.DataFrame, str, dict[str, Any]]:
+    # TODO: Replace with real data fetching & alignment; set spec["is_real"] = True for available series
+    for s in node_specs:
+        s.setdefault("is_real", False)
+    scope_summary = {
+        "cohort": str(claim.get("region", "WLD")),
+        "available_attributes": [s["label"] for s in node_specs if s.get("is_real")],
+    }
+    return None, pd.DataFrame(), pd.DataFrame(), "No real series fetched yet.", scope_summary
+
+
+def compute_alignment_diagnostics(
+    df: pd.DataFrame, node_specs: list[dict[str, Any]]
+) -> pd.DataFrame:
+    # TODO: Replace with real alignment diagnostics
+    return pd.DataFrame({"rows": [len(df)], "columns": [df.shape[1]]})
+
+
+def build_pipeline_stepper_dot(active_step: int = 9) -> str:
+    return (
+        "digraph PipelineStepper {\n"
+        "  rankdir=LR;\n"
+        f'  Step{active_step} [label="Step {active_step}/9", shape=box, style="rounded,filled", fillcolor="#E8F0FE"];\n'
+        "}"
+    )
+
+
+def train_gnn_and_explain(
+    df: pd.DataFrame,
+    node_specs: list[dict[str, Any]],
+    edges: list[tuple[str, str, str]],
+    seq_len: int = 4,
+    epochs: int = 120,
+) -> tuple[dict[str, Any], pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    # TODO: Replace with your Temporal GNN + SHAP + Edge sensitivity implementation
+    metrics = {"test_rmse": None, "epochs": epochs, "seq_len": seq_len}
+    shap_df = pd.DataFrame(
+        {"Attribution Score": [0.0] * len(node_specs)},
+        index=[n["label"] for n in node_specs],
+    )
+    edge_xai_df = pd.DataFrame(
+        [
+            {
+                "Edge": f"{u} -> {v}",
+                "Channel / Role": role,
+                "Edge Sensitivity (|Δ Pred|)": 0.0,
+            }
+            for u, v, role in edges
+        ]
+    )
+    sensitivity_df = pd.DataFrame()
+    return metrics, shap_df, edge_xai_df, sensitivity_df
+
+
+# ---------------------------------------------------------------------------
+# Revised Human-in-the-Loop Multi-Gate Causal & Temporal GNN Pipeline
+# ---------------------------------------------------------------------------
 def extract_initial_variables(question: str) -> VariableExtractionReport:
     claim, llm_used = parse_claim(question)
     influencing = str(
