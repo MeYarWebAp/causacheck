@@ -17,12 +17,12 @@ STEP_DEFINITIONS: list[tuple[int, str, str]] = [
     (1, "Claim Parsing", "Extract treatment, outcome, region, horizon & search terms"),
     (2, "Catalog Discovery", "Search FRED, Eurostat & World Bank catalogs for real series"),
     (3, "Grounded Variables", "Select roles & indicators anchored in discovered data/proxies"),
-    (4, "Data & Provenance", "Fetch live series, align frequencies & flag synthetic series"),
+    (4, "Data & Provenance", "Fetch live series across candidate regions & flag synthetic series"),
     (5, "Alignment Diagnostics", "Check sample overlap, stationarity & linear lead-lag baselines"),
     (6, "Causal DAG", "Build directed graph & validate acyclicity"),
     (7, "Temporal GNN", "Train time-aware PyTorch GNN on N nodes"),
     (8, "XAI & Sensitivity", "Compute node/edge attribution & real-vs-synthetic sensitivity"),
-    (9, "Synthesis", "Generate calibrated verdict with provenance & causal caveats"),
+    (9, "Synthesis", "Scope verdict to available regions/attributes & causal caveats"),
 ]
 
 _WB_INDICATOR_CACHE: list[tuple[str, str]] | None = None
@@ -63,6 +63,7 @@ class WorkflowResult:
     shap_df: pd.DataFrame
     edge_xai_df: pd.DataFrame
     sensitivity_df: pd.DataFrame
+    scope_summary: dict[str, Any]
     summary: str
     data_source_note: str
     llm_used: bool
@@ -612,7 +613,7 @@ def select_grounded_variables(
 
 
 # ---------------------------------------------------------------------------
-# Step 4: Data Retrieval, Frequency Alignment & Provenance Tracking
+# Step 4: Data Retrieval Across Candidate Regions & Provenance Tracking
 # ---------------------------------------------------------------------------
 def _to_monthly_stationary(s: pd.Series, series_tag: str = "", start_date: str = "2000-01-01") -> pd.Series | None:
     s = s.dropna().sort_index()
@@ -666,79 +667,129 @@ def _fetch_fred_series(series_id: str, start_date: str = "2000-01-01") -> pd.Ser
         return None
 
 
-def _fetch_eurostat_series(dataset_code: str, region: str, start_date: str = "2000-01-01") -> pd.Series | None:
-    geo = _resolve_eurostat_geo(region)
-    try:
-        r = requests.get(
-            f"https://ec.europa.eu/eurostat/api/dissemination/statistics/1.0/data/{dataset_code}",
-            params={"geo": geo, "sinceTimePeriod": "2000"},
-            timeout=10,
-        )
-        r.raise_for_status()
-        payload = r.json()
-        values: dict[str, Any] = payload.get("value", {})
-        time_idx: dict[str, int] = (
-            payload.get("dimension", {}).get("time", {}).get("category", {}).get("index", {})
-        )
-        if not values or not time_idx:
-            return None
-        inv_time = {idx: period for period, idx in time_idx.items()}
-        pairs: list[tuple[pd.Timestamp, float]] = []
-        for k, v in values.items():
-            if v is None:
+def _candidate_eurostat_geos(region: str) -> list[str]:
+    primary = _resolve_eurostat_geo(region)
+    ordered = [primary, "EU27_2020", "DE", "FR", "IT", "ES"]
+    out: list[str] = []
+    for g in ordered:
+        if g and g not in out:
+            out.append(g)
+    return out
+
+
+def _fetch_eurostat_series_with_geo(
+    dataset_code: str,
+    region: str,
+    start_date: str = "2000-01-01",
+) -> tuple[str, pd.Series] | None:
+    for geo in _candidate_eurostat_geos(region):
+        try:
+            r = requests.get(
+                f"https://ec.europa.eu/eurostat/api/dissemination/statistics/1.0/data/{dataset_code}",
+                params={"geo": geo, "sinceTimePeriod": "2000"},
+                timeout=10,
+            )
+            r.raise_for_status()
+            payload = r.json()
+            values: dict[str, Any] = payload.get("value", {})
+            time_idx: dict[str, int] = (
+                payload.get("dimension", {}).get("time", {}).get("category", {}).get("index", {})
+            )
+            if not values or not time_idx:
                 continue
-            try:
-                pos = int(k)
-            except ValueError:
+            inv_time = {idx: period for period, idx in time_idx.items()}
+            pairs: list[tuple[pd.Timestamp, float]] = []
+            for k, v in values.items():
+                if v is None:
+                    continue
+                try:
+                    pos = int(k)
+                except ValueError:
+                    continue
+                period = inv_time.get(pos, "")
+                m = re.match(r"^(\d{4})(?:-(\d{2}))?", period)
+                if m:
+                    yr = int(m.group(1))
+                    mo = int(m.group(2)) if m.group(2) else 12
+                    end_day = pd.Timestamp(yr, mo, 1) + pd.offsets.MonthEnd(0)
+                    pairs.append((end_day, float(v)))
+            if len(pairs) < 6:
                 continue
-            period = inv_time.get(pos, "")
-            m = re.match(r"^(\d{4})(?:-(\d{2}))?", period)
-            if m:
-                yr = int(m.group(1))
-                mo = int(m.group(2)) if m.group(2) else 12
-                end_day = pd.Timestamp(yr, mo, 1) + pd.offsets.MonthEnd(0)
-                pairs.append((end_day, float(v)))
-        if len(pairs) < 6:
-            return None
-        s = pd.Series([v for _, v in pairs], index=pd.DatetimeIndex([d for d, _ in pairs]))
-        return _to_monthly_stationary(s, series_tag=dataset_code, start_date=start_date)
-    except Exception:
-        return None
+            s = pd.Series([v for _, v in pairs], index=pd.DatetimeIndex([d for d, _ in pairs]))
+            aligned = _to_monthly_stationary(s, series_tag=dataset_code, start_date=start_date)
+            if aligned is not None:
+                return geo, aligned
+        except Exception:
+            continue
+    return None
 
 
-def _fetch_wb_indicator_series(code: str, country: str, start_date: str = "2000-01-01") -> pd.Series | None:
-    try:
-        r = requests.get(
-            f"https://api.worldbank.org/v2/country/{country}/indicator/{code}",
-            params={"format": "json", "per_page": 100},
-            timeout=8,
-        )
-        r.raise_for_status()
-        data = r.json()
-        if not (isinstance(data, list) and len(data) >= 2 and isinstance(data[1], list)):
-            return None
-        pairs: list[tuple[pd.Timestamp, float]] = []
-        for obs in data[1]:
-            val = obs.get("value")
-            yr = str(obs.get("date", "")).strip()
-            if val is not None and yr.isdigit():
-                pairs.append((pd.Timestamp(f"{yr}-12-31"), float(val)))
-        if len(pairs) < 6:
-            return None
-        s = pd.Series([v for _, v in pairs], index=pd.DatetimeIndex([d for d, _ in pairs]))
-        return _to_monthly_stationary(s, series_tag=code, start_date=start_date)
-    except Exception:
-        return None
+def _candidate_wb_countries(region: str) -> list[str]:
+    primary = _resolve_wb_country(region)
+    ordered = [primary, "WLD", "DEU", "USA", "GBR", "FRA"]
+    out: list[str] = []
+    for c in ordered:
+        if c and c not in out:
+            out.append(c)
+    return out
 
 
-def _fetch_for_binding(source: str, series_id: str, region: str) -> pd.Series | None:
+def _fetch_wb_series_with_country(
+    code: str,
+    region: str,
+    start_date: str = "2000-01-01",
+) -> tuple[str, pd.Series] | None:
+    for country in _candidate_wb_countries(region):
+        try:
+            r = requests.get(
+                f"https://api.worldbank.org/v2/country/{country}/indicator/{code}",
+                params={"format": "json", "per_page": 100},
+                timeout=8,
+            )
+            r.raise_for_status()
+            data = r.json()
+            if not (isinstance(data, list) and len(data) >= 2 and isinstance(data[1], list)):
+                continue
+            pairs: list[tuple[pd.Timestamp, float]] = []
+            for obs in data[1]:
+                val = obs.get("value")
+                yr = str(obs.get("date", "")).strip()
+                if val is not None and yr.isdigit():
+                    pairs.append((pd.Timestamp(f"{yr}-12-31"), float(val)))
+            if len(pairs) < 6:
+                continue
+            s = pd.Series([v for _, v in pairs], index=pd.DatetimeIndex([d for d, _ in pairs]))
+            aligned = _to_monthly_stationary(s, series_tag=code, start_date=start_date)
+            if aligned is not None:
+                return country, aligned
+        except Exception:
+            continue
+    return None
+
+
+def _fetch_for_binding(
+    source: str,
+    series_id: str,
+    region: str,
+) -> tuple[str, str, pd.Series] | None:
     src = (source or "").strip().lower()
     if "fred" in src:
-        return _fetch_fred_series(series_id)
+        s = _fetch_fred_series(series_id)
+        if s is not None:
+            return f"FRED ({series_id.upper()})", "US / Global FRED", s
+        return None
     if "eurostat" in src:
-        return _fetch_eurostat_series(series_id, region)
+        res = _fetch_eurostat_series_with_geo(series_id, region)
+        if res is not None:
+            geo_used, s = res
+            return f"Eurostat ({series_id}, {geo_used})", geo_used, s
+        return None
     if "world bank" in src or src == "wb":
-        return _fetch_wb_indicator_series(series_id, _resolve_wb_country(region))
+        res = _fetch_wb_series_with_country(series_id, region)
+        if res is not None:
+            ctry_used, s = res
+            return f"World Bank ({series_id}, {ctry_used})", ctry_used, s
+        return None
     return None
 
 
@@ -746,60 +797,67 @@ def fetch_and_align_data(
     claim: dict[str, Any],
     node_specs: list[dict[str, Any]],
     catalog_candidates: list[dict[str, str]],
-) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, str]:
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, str, dict[str, Any]]:
     region_str = str(claim.get("region", "WLD")).strip()
     real_series: dict[str, pd.Series] = {}
     provenance_rows: list[dict[str, str]] = []
     indicator_rows: list[dict[str, str]] = []
+    observed_regions: list[str] = []
+    available_attributes: list[str] = []
+    synthetic_attributes: list[str] = []
 
     for spec in node_specs:
         lbl = spec["label"]
         binding = spec.get("binding")
-        fetched: pd.Series | None = None
-        matched_source = ""
-        matched_status = ""
+        fetched_pack: tuple[str, str, pd.Series] | None = None
 
         if isinstance(binding, dict) and binding.get("source") and binding.get("id"):
-            fetched = _fetch_for_binding(str(binding["source"]), str(binding["id"]), region_str)
-            if fetched is not None:
-                matched_source = f"{binding['source']} ({binding['id']})"
-                matched_status = f"REAL (Live {binding['source']})"
+            fetched_pack = _fetch_for_binding(str(binding["source"]), str(binding["id"]), region_str)
 
-        if fetched is None:
+        if fetched_pack is None:
             toks = set(_extract_keywords(lbl))
             for cand in catalog_candidates:
                 hay = f"{cand.get('name', '')} {cand.get('query', '')}".lower()
                 if any(t in hay for t in toks):
-                    fetched = _fetch_for_binding(cand["source"], cand["id"], region_str)
-                    if fetched is not None:
-                        matched_source = f"{cand['source']} ({cand['id']})"
-                        matched_status = f"REAL (Live {cand['source']})"
+                    fetched_pack = _fetch_for_binding(cand["source"], cand["id"], region_str)
+                    if fetched_pack is not None:
                         break
 
-        if fetched is not None:
+        if fetched_pack is not None:
+            matched_source, eff_region, fetched = fetched_pack
+            matched_status = f"REAL (Live {matched_source.split(chr(40))[0].strip()})"
             real_series[spec["id"]] = fetched
             spec["is_real"] = True
+            spec["effective_region"] = eff_region
+            if eff_region not in observed_regions:
+                observed_regions.append(eff_region)
+            available_attributes.append(f"{lbl} [{spec['role']}]")
             provenance_rows.append({
                 "Node": spec["id"],
                 "Concept": lbl,
                 "Role": spec["role"],
+                "Effective Region": eff_region,
                 "Data Status": matched_status,
-                "Provenance": f"Fetched {len(fetched)} monthly-aligned observations from {matched_source}",
+                "Provenance": f"Fetched {len(fetched)} monthly-aligned obs from {matched_source}",
             })
             indicator_rows.append({
                 "Node": spec["id"],
                 "Role": spec["role"],
                 "Indicator": lbl,
+                "Region": eff_region,
                 "Source": matched_source,
                 "Data Type": matched_status,
                 "Lags": "t-1..t-4",
             })
         else:
             spec["is_real"] = False
+            spec["effective_region"] = "Modeled"
+            synthetic_attributes.append(f"{lbl} [{spec['role']}]")
             provenance_rows.append({
                 "Node": spec["id"],
                 "Concept": lbl,
                 "Role": spec["role"],
+                "Effective Region": "Modeled",
                 "Data Status": "SYNTHETIC / MODELED",
                 "Provenance": f"No live series returned for '{lbl}'; modeled synthetically",
             })
@@ -807,6 +865,7 @@ def fetch_and_align_data(
                 "Node": spec["id"],
                 "Role": spec["role"],
                 "Indicator": lbl,
+                "Region": "Modeled",
                 "Source": "Synthetic Generator",
                 "Data Type": "SYNTHETIC / MODELED",
                 "Lags": "t-1..t-4",
@@ -831,13 +890,20 @@ def fetch_and_align_data(
                 cols_data[nid] = s_aligned.interpolate(limit_direction="both").fillna(0.0).to_numpy(dtype=np.float64)
                 continue
             spec["is_real"] = False
+            attr_tag = f"{spec['label']} [{spec['role']}]"
+            if attr_tag in available_attributes:
+                available_attributes.remove(attr_tag)
+            if attr_tag not in synthetic_attributes:
+                synthetic_attributes.append(attr_tag)
             for row in provenance_rows:
                 if row["Node"] == nid:
                     row["Data Status"] = "SYNTHETIC / MODELED"
+                    row["Effective Region"] = "Modeled"
                     row["Provenance"] = "Insufficient overlapping live observations; modeled synthetically"
             for row in indicator_rows:
                 if row["Node"] == nid:
                     row["Data Type"] = "SYNTHETIC / MODELED"
+                    row["Region"] = "Modeled"
 
         if spec["role"] == "Confounder":
             cols_data[nid] = rng.normal(0.0, 1.0, n)
@@ -864,7 +930,13 @@ def fetch_and_align_data(
         f"{real_count} of {len(provenance_rows)} series use REAL live data; "
         f"{syn_count} series are explicitly SYNTHETIC / MODELED."
     )
-    return ind_df, ts_df, prov_df, note
+    scope_summary = {
+        "requested_region": region_str or "WLD",
+        "available_regions": observed_regions or ["None (Modeled Only)"],
+        "available_attributes": available_attributes,
+        "synthetic_attributes": synthetic_attributes,
+    }
+    return ind_df, ts_df, prov_df, note, scope_summary
 
 
 # ---------------------------------------------------------------------------
@@ -895,6 +967,7 @@ def compute_alignment_diagnostics(
         rows.append({
             "Node": nid,
             "Role": spec["role"],
+            "Region": spec.get("effective_region", "Modeled"),
             "Provenance": "REAL" if spec.get("is_real") else "SYNTHETIC / MODELED",
             "Obs (T)": int(len(x)),
             "Std Dev": round(std_val, 4),
@@ -1168,7 +1241,7 @@ def train_gnn_and_explain(
 
 
 # ---------------------------------------------------------------------------
-# Step 9: Generic Natural-Language Synthesis
+# Step 9: Scope-Bounded Natural-Language Synthesis
 # ---------------------------------------------------------------------------
 def synthesize_explanation(
     claim: dict[str, Any],
@@ -1176,6 +1249,7 @@ def synthesize_explanation(
     attr_df: pd.DataFrame,
     edge_xai_df: pd.DataFrame,
     sensitivity_df: pd.DataFrame,
+    scope_summary: dict[str, Any],
     metrics: dict[str, Any],
     data_note: str,
 ) -> tuple[str, bool]:
@@ -1187,37 +1261,39 @@ def synthesize_explanation(
         if match_rows:
             t_score = float(attr_df.loc[match_rows[0], "Attribution Score"])
 
+    avail_regions = ", ".join(scope_summary.get("available_regions", []))
+    avail_attrs = ", ".join(scope_summary.get("available_attributes", [])) or "None"
+    synth_attrs = ", ".join(scope_summary.get("synthetic_attributes", [])) or "None"
+
     sens_summary = "; ".join(
         f"{r['Check']}: {r['Metric']} ({r['Interpretation']})"
         for _, r in sensitivity_df.iterrows()
     )
 
     prompt = (
-        "Summarize these temporal-GNN, diagnostics, and XAI findings for the user's question in "
-        "clear, cautious English. Explicitly report data provenance (real vs. synthetic), "
-        "synthetic reliance, and distinguish graph/predictive sensitivity from causal identification:\n"
+        "Summarize these findings in clear, cautious English while strictly bounding the empirical "
+        "claim to the regions and attributes where live data is actually available. "
+        "Do not generalize beyond available regions or treat synthetic/modeled attributes as observed facts.\n"
         f"Question: {claim.get('question')}\n"
-        f"Grounded Variables: {json.dumps(claim.get('grounded_variables', {}))}\n"
-        f"Treatment Attribution Score: {t_score}\n"
-        f"Most Sensitive Edge: {top_edge}\n"
+        f"Requested Region: {scope_summary.get('requested_region')} | Available Data Regions: {avail_regions}\n"
+        f"Available REAL Attributes: {avail_attrs}\n"
+        f"SYNTHETIC / MODELED Attributes: {synth_attrs}\n"
+        f"Treatment Attribution Score: {t_score} | Most Sensitive Edge: {top_edge} | Test RMSE: {metrics.get('test_rmse')}\n"
         f"Sensitivity Checks: {sens_summary}\n"
-        f"Test RMSE: {metrics.get('test_rmse')}\n"
         f"Data Provenance: {data_note}"
     )
     txt, _ = _call_gemini_text(prompt)
     if txt:
         return txt, True
 
-    grounded_treat = claim.get("grounded_variables", {}).get("treatment", claim.get("treatment"))
-    grounded_out = claim.get("grounded_variables", {}).get("outcome", claim.get("outcome"))
     summary = (
-        f"For **{claim.get('question')}** (*Treatment:* {grounded_treat} -> "
-        f"*Outcome:* {grounded_out}), the Temporal GNN reaches a test RMSE of "
-        f"**{metrics['test_rmse']}** (*{metrics['attribution_method']}*). The treatment node "
-        f"has an attribution score of **{t_score:.4f}**, with highest edge sensitivity along "
-        f"**{top_edge}** ({sens_summary}).\n\n"
-        f"**Provenance & Causal Caveat:** {data_note} Predictive attribution and sensitivity checks "
-        f"do not establish exogenous causal identification."
+        f"For **{claim.get('question')}**, empirical scope is bounded to available live regions "
+        f"(**{avail_regions}**, requested: *{scope_summary.get('requested_region')}*) and observed "
+        f"attributes (**{avail_attrs}**). Unobserved or modeled attributes (**{synth_attrs}**) "
+        f"are synthetic placeholders.\n\n"
+        f"In the Temporal GNN (test RMSE **{metrics['test_rmse']}**), treatment attribution is "
+        f"**{t_score:.4f}** and highest edge sensitivity is **{top_edge}** ({sens_summary}). "
+        f"{data_note} Predictive sensitivity does not establish exogenous causal identification."
     )
     return summary, False
 
@@ -1242,8 +1318,10 @@ def run_full_causal_workflow(
     log(3, "Step 3/9 — Selecting variables and roles grounded in discovered catalog series...")
     node_specs, indicators_df, llm_var_used = select_grounded_variables(claim, catalog_candidates)
 
-    log(4, "Step 4/9 — Fetching live series, aligning frequencies, and flagging synthetic series...")
-    _, ts_df, prov_df, data_note = fetch_and_align_data(claim, node_specs, catalog_candidates)
+    log(4, "Step 4/9 — Fetching live series across candidate regions and flagging synthetic series...")
+    _, ts_df, prov_df, data_note, scope_summary = fetch_and_align_data(
+        claim, node_specs, catalog_candidates
+    )
 
     log(5, "Step 5/9 — Running alignment diagnostics (persistence and lag-1 correlation)...")
     diagnostics_df = compute_alignment_diagnostics(ts_df, node_specs)
@@ -1255,9 +1333,9 @@ def run_full_causal_workflow(
     log(8, "Step 8/9 — Computing XAI attribution, edge ablation, and provenance sensitivity...")
     metrics, attr_df, edge_xai_df, sensitivity_df = train_gnn_and_explain(ts_df, node_specs, edges)
 
-    log(9, "Step 9/9 — Synthesizing verdict, provenance note, and causal caveats...")
+    log(9, "Step 9/9 — Synthesizing scope-bounded verdict, provenance note, and causal caveats...")
     summary, llm_sum_used = synthesize_explanation(
-        claim, node_specs, attr_df, edge_xai_df, sensitivity_df, metrics, data_note
+        claim, node_specs, attr_df, edge_xai_df, sensitivity_df, scope_summary, metrics, data_note
     )
 
     return WorkflowResult(
@@ -1275,6 +1353,7 @@ def run_full_causal_workflow(
         shap_df=attr_df,
         edge_xai_df=edge_xai_df,
         sensitivity_df=sensitivity_df,
+        scope_summary=scope_summary,
         summary=summary,
         data_source_note=data_note,
         llm_used=llm_parse_used or llm_var_used or llm_sum_used,
