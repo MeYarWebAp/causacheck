@@ -1633,6 +1633,6 @@ def run_full_causal_workflow(
     log(4, "Step 4/9 — Locking single cohort, probing same-cohort gaps, and flagging synthetic series...")
     _, ts_df, prov_df, data_note, scope_summary = fetch_and_align_data(
         claim, node_specs, catalog_candidates
-    )
+)
 
-    log(5, "Step 5/9 — Running alignment diagnostics (persistence and lag-1 correlation)
+    log(5, "Step 5/9 — Running alignment diagnostics (persistence and lag-1 correlation)...")
