@@ -67,7 +67,7 @@ if run_clicked:
     col2.metric("Test MAE", result.metrics.get("test_mae"))
     col3.metric(
         "Train / Test Windows",
-        f"{result.metrics.get(\'train_samples\')} / {result.metrics.get(\'test_samples\')}",
+        f"{result.metrics.get('train_samples')} / {result.metrics.get('test_samples')}",
     )
     col4.metric("LLM Active", "Yes" if result.llm_used else "Fallback")
 
@@ -83,7 +83,7 @@ if run_clicked:
     with tab1:
         st.subheader("Synthesis & Causal Caveats")
         st.markdown(result.summary)
-        st.caption(f"Attribution method: {result.metrics.get(\'attribution_method\')}")
+        st.caption(f"Attribution method: {result.metrics.get('attribution_method')}")
 
     with tab2:
         st.subheader("Causal DAG")
