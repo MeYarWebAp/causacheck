@@ -8,7 +8,7 @@ import streamlit as st
 
 
 def _load_pipeline_module():
-    for candidate in ("pipeline.py", "pipeline-v13.py", "pipeline-v13-clean.py"):
+    for candidate in ("pipeline-v13-clean.py", "pipeline.py", "pipeline-v13.py"):
         p = Path(__file__).resolve().with_name(candidate)
         if p.exists():
             module_name = "causacheck_pipeline"
@@ -38,8 +38,8 @@ st.set_page_config(
 
 st.title("causacheck")
 st.caption(
-    "Variable-agnostic 9-step causal workflow: claim parsing, catalog discovery, grounded variable selection, "
-    "single-cohort retrieval & provenance, alignment diagnostics, Temporal GNN, XAI & scope-bounded synthesis."
+    "Variable-agnostic 9-step causal workflow: claim parsing, metadata-driven catalog grounding, "
+    "real-data & DAG review before synthetic fallback, Temporal GNN, XAI & scope-bounded synthesis."
 )
 
 if "pending_report" not in st.session_state:
@@ -54,7 +54,7 @@ question = st.text_input(
     placeholder="e.g., Does late marriage lead to increasing divorce rates?",
 )
 
-run_clicked = st.button("Discover Data & Prepare Workflow", type="primary")
+run_clicked = st.button("Discover Data, Map Columns & Preview DAG", type="primary")
 
 stepper_placeholder = st.empty()
 stepper_placeholder.graphviz_chart(build_pipeline_stepper_dot(active_step=0))
@@ -69,7 +69,10 @@ if run_clicked:
     st.session_state.active_question = question.strip()
 
     progress_bar = st.progress(0.0)
-    status_box = st.status("Discovering data & checking cohort availability (Steps 1–4)...", expanded=True)
+    status_box = st.status(
+        "Inspecting real data, metadata mappings & causal DAG before synthetic fallback (Steps 1–4)...",
+        expanded=True,
+    )
     step_slots = {step_num: st.empty() for step_num, _, _ in STEP_DEFINITIONS}
 
     for step_num, title, desc in STEP_DEFINITIONS:
@@ -95,7 +98,7 @@ if run_clicked:
         )
         st.session_state.pending_report = report
         status_box.update(
-            label="Steps 1–4 complete — review available data and confirm to run analysis",
+            label="Steps 1–4 complete — review real data, metadata mappings & DAG before synthetic fallback",
             state="complete",
             expanded=False,
         )
@@ -108,19 +111,48 @@ pending_report: DataAvailabilityReport | None = st.session_state.pending_report
 if pending_report is not None and st.session_state.workflow_result is None:
     st.divider()
     st.markdown(pending_report.announcement_text)
+
+    st.subheader("Prompt Variable ↔ Dataset Column Metadata Mapping")
+    if pending_report.mapping_df is not None and not pending_report.mapping_df.empty:
+        st.dataframe(pending_report.mapping_df, use_container_width=True)
+
+    st.subheader("Causal DAG Preview (Before Synthetic Fallback & Modeling)")
+    if pending_report.dag_dot_graph:
+        st.graphviz_chart(pending_report.dag_dot_graph)
+
+    st.subheader("Cohort Provenance Details")
     st.dataframe(pending_report.provenance_df, use_container_width=True)
 
     real_vars_count = len(pending_report.scope_summary.get("available_attributes", []))
-    allow_synth = False
-    if real_vars_count == 0:
-        allow_synth = st.checkbox(
-            "Proceed anyway using 100% synthetic / modeled data (0 real same-cohort variables found)",
-            value=False,
-        )
+    missing_vars = (
+        pending_report.synthetic_suggestions
+        or pending_report.scope_summary.get("synthetic_attributes", [])
+    )
 
-    if st.button("Confirm & Run Causal Analysis (Steps 5–9)", type="primary"):
+    allow_synth = True
+    if missing_vars:
+        if real_vars_count == 0:
+            allow_synth = st.checkbox(
+                "Allow 100% synthetic / modeled fallback (0 real same-cohort variables found)",
+                value=False,
+            )
+        else:
+            allow_synth = st.checkbox(
+                f"Apply synthetic / modeled fallback for unconfirmed variable(s): {', '.join(missing_vars)}",
+                value=True,
+            )
+
+    confirm_disabled = bool(missing_vars and real_vars_count == 0 and not allow_synth)
+    if st.button(
+        "Confirm & Run Remaining Steps (Steps 5–9)",
+        type="primary",
+        disabled=confirm_disabled,
+    ):
         progress_bar = st.progress(4 / len(STEP_DEFINITIONS))
-        status_box = st.status("Running causal DAG, Temporal GNN & XAI (Steps 5–9)...", expanded=True)
+        status_box = st.status(
+            "Running alignment diagnostics, Temporal GNN, XAI & synthesis (Steps 5–9)...",
+            expanded=True,
+        )
         step_slots = {step_num: st.empty() for step_num, _, _ in STEP_DEFINITIONS}
         for s_num, s_title, s_desc in STEP_DEFINITIONS:
             if s_num <= 4:
