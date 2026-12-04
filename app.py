@@ -30,6 +30,7 @@ extract_initial_variables = _pipe.extract_initial_variables
 expand_domain_variables = _pipe.expand_domain_variables
 discover_proxies_and_available_dag = _pipe.discover_proxies_and_available_dag
 run_gnn_xai_and_translation = _pipe.run_gnn_xai_and_translation
+get_last_llm_error = getattr(_pipe, "get_last_llm_error", lambda: None)
 
 st.set_page_config(
     page_title="causacheck — Interactive Domain-to-GNN Causal Engine",
@@ -92,6 +93,8 @@ if ext is not None and st.session_state.domain_report is None:
         f"Extraction source: {'LLM' if ext.llm_used else 'Fallback rule parser'} | "
         f"Region: `{ext.region}` | Horizon: `{ext.horizon}`"
     )
+    if not ext.llm_used and get_last_llm_error():
+        st.warning(f"LLM fallback reason: `{get_last_llm_error()}`")
     st.write(
         "Please confirm whether we have accurately identified your "
         "**influencing variable** and **depending variable** (you can edit either field before continuing):"
@@ -128,6 +131,8 @@ if dom is not None and st.session_state.availability_report is None:
     st.caption(
         f"Domain expansion source: {'LLM Domain Knowledge' if dom.llm_used else 'Fallback domain heuristic'}"
     )
+    if not dom.llm_used and get_last_llm_error():
+        st.warning(f"LLM fallback reason: `{get_last_llm_error()}`")
     st.write(
         f"**Confirmed Influencing Variable:** {dom.influencing_variable} | "
         f"**Confirmed Depending Variable:** {dom.depending_variable}"
