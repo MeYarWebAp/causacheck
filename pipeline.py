@@ -43,16 +43,33 @@ class WorkflowResult:
     llm_used: bool
 
 
-def _get_openai_api_key() -> str:
-    env_key = os.getenv("OPENAI_API_KEY", "").strip()
-    if env_key:
-        return env_key
+def _get_secret_or_env(key: str, default: str = "") -> str:
+    env_val = os.getenv(key, "").strip()
+    if env_val:
+        return env_val
     try:
         import streamlit as st
 
-        return str(st.secrets.get("OPENAI_API_KEY", "")).strip()
+        val = str(st.secrets.get(key, "")).strip()
+        if val:
+            return val
     except Exception:
-        return ""
+        pass
+    return default
+
+
+def _get_openai_api_key() -> str:
+    return _get_secret_or_env("OPENAI_API_KEY", "")
+
+
+def _get_openai_models() -> list[str]:
+    configured = _get_secret_or_env("OPENAI_MODEL", "")
+    candidates = [m.strip() for m in [configured, "gpt-4.1-mini", "gpt-4o-mini"] if m.strip()]
+    seen: list[str] = []
+    for m in candidates:
+        if m not in seen:
+            seen.append(m)
+    return seen
 
 
 def build_pipeline_stepper_dot(active_step: int = 8) -> str:
@@ -97,11 +114,13 @@ def _slug_node(label: str, fallback: str, used: set[str]) -> str:
 # ---------------------------------------------------------------------------
 def extract_claim_and_variables(question: str) -> tuple[dict[str, Any], bool]:
     api_key = _get_openai_api_key()
+    last_error: str | None = None
+
     if api_key:
         try:
             from openai import OpenAI
 
-            client = OpenAI(api_key=api_key)
+            client = OpenAI(api_key=api_key, timeout=20.0)
             prompt = (
                 "Analyze this causal claim or research question and return strictly valid JSON with:\n"
                 "- 'question': string\n"
@@ -114,23 +133,30 @@ def extract_claim_and_variables(question: str) -> tuple[dict[str, Any], bool]:
                 "- 'fred_candidates': optional dict mapping any label above to a valid FRED series ID if applicable, else {}\n"
                 f"Input:\n{question}"
             )
-            resp = client.chat.completions.create(
-                model="gpt-4o-mini",
-                temperature=0.1,
-                response_format={"type": "json_object"},
-                messages=[{"role": "user", "content": prompt}],
-            )
-            data = json.loads(resp.choices[0].message.content or "{}")
-            if data.get("treatment") and data.get("outcome"):
-                data.setdefault("question", question)
-                data.setdefault("confounders", ["Common Cause"])
-                data.setdefault("mediators", ["Intermediate Channel"])
-                data.setdefault("region", "Unspecified")
-                data.setdefault("horizon", "Monthly")
-                data.setdefault("fred_candidates", {})
-                return data, True
-        except Exception:
-            pass
+            for model_name in _get_openai_models():
+                try:
+                    resp = client.chat.completions.create(
+                        model=model_name,
+                        temperature=0.1,
+                        response_format={"type": "json_object"},
+                        messages=[{"role": "user", "content": prompt}],
+                    )
+                    data = json.loads(resp.choices[0].message.content or "{}")
+                    if data.get("treatment") and data.get("outcome"):
+                        data.setdefault("question", question)
+                        data.setdefault("confounders", ["Common Cause"])
+                        data.setdefault("mediators", ["Intermediate Channel"])
+                        data.setdefault("region", "Unspecified")
+                        data.setdefault("horizon", "Monthly")
+                        data.setdefault("fred_candidates", {})
+                        return data, True
+                    last_error = f"{model_name}: missing 'treatment' or 'outcome' in JSON"
+                except Exception as model_exc:
+                    last_error = f"{model_name}: {model_exc}"
+        except Exception as exc:
+            last_error = str(exc)
+    else:
+        last_error = "OPENAI_API_KEY not found in environment or Streamlit secrets."
 
     stripped = re.sub(
         r"^(does|do|did|is|are|was|were|can|could|will|would|should)\s+",
@@ -145,13 +171,13 @@ def extract_claim_and_variables(question: str) -> tuple[dict[str, Any], bool]:
         flags=re.I,
     )
     if len(parts) == 2 and parts[0].strip() and parts[1].strip():
-        treatment = parts[0].strip(" ?.,")[:50]
-        outcome = parts[1].strip(" ?.,")[:50]
+        treatment = re.sub(r"^(to|a|an|the)\s+", "", parts[0].strip(" ?.,"), flags=re.I)[:50]
+        outcome = re.sub(r"^(to|a|an|the)\s+", "", parts[1].strip(" ?.,"), flags=re.I)[:50]
     else:
-        treatment = stripped.strip(" ?.,")[:50] or "Treatment"
+        treatment = re.sub(r"^(to|a|an|the)\s+", "", stripped.strip(" ?.,"), flags=re.I)[:50] or "Treatment"
         outcome = "Outcome"
 
-    fallback = {
+    fallback: dict[str, Any] = {
         "question": question,
         "treatment": treatment,
         "outcome": outcome,
@@ -161,6 +187,8 @@ def extract_claim_and_variables(question: str) -> tuple[dict[str, Any], bool]:
         "horizon": "Monthly",
         "fred_candidates": {},
     }
+    if last_error:
+        fallback["llm_error"] = last_error
     return fallback, False
 
 
@@ -585,7 +613,7 @@ def synthesize_explanation(
         try:
             from openai import OpenAI
 
-            client = OpenAI(api_key=api_key)
+            client = OpenAI(api_key=api_key, timeout=20.0)
             prompt = (
                 "Summarize these temporal-GNN and XAI findings for the user's question in "
                 "clear, cautious English. Explicitly report data provenance (real vs. synthetic) "
@@ -597,14 +625,18 @@ def synthesize_explanation(
                 f"Test RMSE: {metrics.get('test_rmse')}\n"
                 f"Data Provenance: {data_note}"
             )
-            resp = client.chat.completions.create(
-                model="gpt-4o-mini",
-                temperature=0.2,
-                messages=[{"role": "user", "content": prompt}],
-            )
-            txt = (resp.choices[0].message.content or "").strip()
-            if txt:
-                return txt, True
+            for model_name in _get_openai_models():
+                try:
+                    resp = client.chat.completions.create(
+                        model=model_name,
+                        temperature=0.2,
+                        messages=[{"role": "user", "content": prompt}],
+                    )
+                    txt = (resp.choices[0].message.content or "").strip()
+                    if txt:
+                        return txt, True
+                except Exception:
+                    continue
         except Exception:
             pass
 
