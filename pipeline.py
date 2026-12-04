@@ -17,12 +17,22 @@ STEP_DEFINITIONS: list[tuple[int, str, str]] = [
     (1, "Claim Parsing", "Extract treatment, outcome, region & horizon"),
     (2, "Variables", "Identify confounders, treatment, mediators & outcome"),
     (3, "Proxies & Roles", "Map concepts to empirical series or proxies"),
-    (4, "Data & Provenance", "Fetch real FRED series & flag synthetic series"),
+    (4, "Data & Provenance", "Fetch real FRED / World Bank series & flag synthetic"),
     (5, "Causal DAG", "Build directed graph & validate acyclicity"),
     (6, "Temporal GNN", "Train time-aware PyTorch GNN on N nodes"),
     (7, "XAI Attribution", "Compute feature & edge sensitivity"),
     (8, "Synthesis", "Generate calibrated natural-language verdict"),
 ]
+
+_WB_INDICATOR_CACHE: list[tuple[str, str]] | None = None
+
+_STOPWORDS: set[str] = {
+    "a", "an", "and", "are", "as", "at", "be", "by", "can", "could", "did",
+    "do", "does", "for", "from", "has", "have", "how", "in", "into", "is",
+    "it", "its", "lead", "leads", "led", "of", "on", "or", "rate", "rates",
+    "the", "their", "there", "to", "was", "were", "what", "when", "where",
+    "which", "who", "why", "will", "with", "would",
+}
 
 
 @dataclass
@@ -65,8 +75,13 @@ def _get_gemini_api_key() -> str:
     )
 
 
+def _get_fred_api_key() -> str:
+    return _get_secret_or_env("FRED_API_KEY", "")
+
+
 def _redact_secret(text: str, api_key: str) -> str:
     cleaned = re.sub(r"([?&]key=)[^&\s]+", r"\1REDACTED", text)
+    cleaned = re.sub(r"([?&]api_key=)[^&\s]+", r"\1REDACTED", cleaned)
     if api_key:
         cleaned = cleaned.replace(api_key, "REDACTED")
     return cleaned
@@ -117,7 +132,7 @@ def _get_gemini_models(api_key: str = "") -> list[str]:
     return seen
 
 
-def _call_gemini_json(prompt: str) -> tuple[dict[str, Any] | None, str | None]:
+def _call_gemini(prompt: str, json_mode: bool = False) -> tuple[str | None, str | None]:
     api_key = _get_gemini_api_key()
     if not api_key:
         return None, "GEMINI_API_KEY not found in environment or Streamlit secrets."
@@ -129,52 +144,12 @@ def _call_gemini_json(prompt: str) -> tuple[dict[str, Any] | None, str | None]:
                 f"https://generativelanguage.googleapis.com/v1beta/models/"
                 f"{model_name}:generateContent?key={api_key}"
             )
+            gen_cfg: dict[str, Any] = {"temperature": 0.1 if json_mode else 0.2}
+            if json_mode:
+                gen_cfg["responseMimeType"] = "application/json"
             payload = {
                 "contents": [{"parts": [{"text": prompt}]}],
-                "generationConfig": {
-                    "temperature": 0.1,
-                    "responseMimeType": "application/json",
-                },
-            }
-            r = requests.post(url, json=payload, timeout=20)
-            r.raise_for_status()
-            data = r.json()
-            text = (
-                data.get("candidates", [{}])[0]
-                .get("content", {})
-                .get("parts", [{}])[0]
-                .get("text", "")
-            ).strip()
-            if not text:
-                last_error = f"{model_name}: empty response from Gemini"
-                continue
-            parsed = json.loads(text)
-            if isinstance(parsed, dict):
-                return parsed, None
-            last_error = f"{model_name}: JSON root is not an object"
-        except Exception as exc:
-            last_error = f"{model_name}: {_redact_secret(str(exc), api_key)}"
-
-    return None, last_error or "Unknown Gemini error"
-
-
-def _call_gemini_text(prompt: str) -> tuple[str | None, str | None]:
-    api_key = _get_gemini_api_key()
-    if not api_key:
-        return None, "GEMINI_API_KEY not found in environment or Streamlit secrets."
-
-    last_error: str | None = None
-    for model_name in _get_gemini_models(api_key):
-        try:
-            url = (
-                f"https://generativelanguage.googleapis.com/v1beta/models/"
-                f"{model_name}:generateContent?key={api_key}"
-            )
-            payload = {
-                "contents": [{"parts": [{"text": prompt}]}],
-                "generationConfig": {
-                    "temperature": 0.2,
-                },
+                "generationConfig": gen_cfg,
             }
             r = requests.post(url, json=payload, timeout=20)
             r.raise_for_status()
@@ -187,11 +162,28 @@ def _call_gemini_text(prompt: str) -> tuple[str | None, str | None]:
             ).strip()
             if text:
                 return text, None
-            last_error = f"{model_name}: empty text response from Gemini"
+            last_error = f"{model_name}: empty response from Gemini"
         except Exception as exc:
             last_error = f"{model_name}: {_redact_secret(str(exc), api_key)}"
 
     return None, last_error or "Unknown Gemini error"
+
+
+def _call_gemini_json(prompt: str) -> tuple[dict[str, Any] | None, str | None]:
+    raw, err = _call_gemini(prompt, json_mode=True)
+    if not raw:
+        return None, err
+    try:
+        parsed = json.loads(raw)
+        if isinstance(parsed, dict):
+            return parsed, None
+        return None, "Gemini JSON root is not an object"
+    except Exception as exc:
+        return None, f"JSON parse error: {exc}"
+
+
+def _call_gemini_text(prompt: str) -> tuple[str | None, str | None]:
+    return _call_gemini(prompt, json_mode=False)
 
 
 def build_pipeline_stepper_dot(active_step: int = 8) -> str:
@@ -242,9 +234,9 @@ def extract_claim_and_variables(question: str) -> tuple[dict[str, Any], bool]:
         "- 'outcome': concise label for the target outcome\n"
         "- 'confounders': list of 1 to 2 concise labels for common causes\n"
         "- 'mediators': list of 1 to 2 concise labels for intermediate channels\n"
-        "- 'region': concise scope or 'Unspecified'\n"
+        "- 'region': concise scope (country/region name if mentioned or implied, else 'WLD' or 'USA' or 'Unspecified')\n"
         "- 'horizon': concise time scope or 'Monthly'\n"
-        "- 'fred_candidates': optional dict mapping any label above to a valid FRED series ID if applicable, else {}\n"
+        "- 'fred_candidates': optional dict mapping any label above to a FRED series ID ONLY if you are confident it exists and fits; otherwise omit or set {}\n"
         f"Input:\n{question}"
     )
     data, err = _call_gemini_json(prompt)
@@ -294,9 +286,33 @@ def extract_claim_and_variables(question: str) -> tuple[dict[str, Any], bool]:
 
 
 # ---------------------------------------------------------------------------
-# Steps 3 & 4: Dynamic Node Schema, FRED Retrieval & Provenance Tracking
+# Steps 3 & 4: Multi-Source Lookup (FRED + World Bank) & Provenance Tracking
 # ---------------------------------------------------------------------------
-def _fetch_fred_monthly_series(series_id: str, start_date: str = "2005-01-01") -> pd.Series | None:
+def _to_monthly_stationary(s: pd.Series, series_tag: str = "", start_date: str = "2000-01-01") -> pd.Series | None:
+    s = s.dropna().sort_index()
+    s = s[s.index >= pd.to_datetime(start_date)]
+    if len(s) < 5:
+        return None
+
+    median_days = s.index.to_series().diff().dt.days.median()
+    if pd.notna(median_days) and median_days > 45:
+        monthly = s.resample("ME").interpolate(method="time").dropna()
+    else:
+        monthly = s.resample("ME").mean().interpolate(limit=2).dropna()
+
+    if len(monthly) < 24:
+        return None
+
+    upper_tag = series_tag.upper()
+    if any(k in upper_tag for k in ["RATE", "FEDFUNDS", "GS10", "TB3MS", "UNRATE", "AGE", "INDEX", "RATIO"]):
+        out = monthly.diff().dropna()
+    else:
+        out = monthly.pct_change().dropna() * 100.0
+    out = out.replace([np.inf, -np.inf], np.nan).dropna()
+    return out if len(out) >= 20 else None
+
+
+def _fetch_fred_series(series_id: str, start_date: str = "2000-01-01") -> pd.Series | None:
     sid = re.sub(r"[^A-Za-z0-9_]", "", series_id.upper())
     if not sid:
         return None
@@ -305,9 +321,9 @@ def _fetch_fred_monthly_series(series_id: str, start_date: str = "2005-01-01") -
         r = requests.get(url, timeout=8)
         r.raise_for_status()
         lines = [line.strip() for line in r.text.splitlines() if line.strip()]
-        if len(lines) < 12:
+        if len(lines) < 6:
             return None
-        rows = []
+        rows: list[tuple[str, float]] = []
         for line in lines[1:]:
             parts = line.split(",")
             if len(parts) < 2:
@@ -316,18 +332,161 @@ def _fetch_fred_monthly_series(series_id: str, start_date: str = "2005-01-01") -
             if val in (".", "NaN", ""):
                 continue
             rows.append((dt, float(val)))
-        if not rows:
+        if len(rows) < 5:
             return None
         s = pd.Series([v for _, v in rows], index=pd.to_datetime([d for d, _ in rows]))
-        s = s[s.index >= pd.to_datetime(start_date)]
-        monthly = s.resample("ME").mean().dropna()
-        if len(monthly) < 24:
-            return None
-        if any(tag in sid for tag in ["RATE", "FEDFUNDS", "GS10", "TB3MS", "UNRATE"]):
-            return monthly.diff().dropna()
-        return monthly.pct_change().dropna() * 100.0
+        return _to_monthly_stationary(s, series_tag=sid, start_date=start_date)
     except Exception:
         return None
+
+
+def _search_fred_candidates(label: str) -> list[str]:
+    keywords = [
+        w for w in re.findall(r"[A-Za-z0-9]+", label.lower())
+        if len(w) >= 3 and w not in _STOPWORDS
+    ]
+    if not keywords:
+        return []
+    query = " ".join(keywords[:4])
+    candidates: list[str] = []
+
+    fred_key = _get_fred_api_key()
+    if fred_key:
+        try:
+            r = requests.get(
+                "https://api.stlouisfed.org/fred/series/search",
+                params={"search_text": query, "api_key": fred_key, "file_type": "json", "limit": 6},
+                timeout=8,
+            )
+            r.raise_for_status()
+            for item in r.json().get("seriess", []):
+                sid = str(item.get("id", "")).strip()
+                if sid and sid not in candidates:
+                    candidates.append(sid)
+        except Exception:
+            pass
+
+    if not candidates:
+        try:
+            r = requests.get(
+                "https://fred.stlouisfed.org/tags/series",
+                params={"t": query},
+                timeout=8,
+                headers={"User-Agent": "Mozilla/5.0"},
+            )
+            r.raise_for_status()
+            for sid in re.findall(r"/series/([A-Z0-9_]{3,25})", r.text):
+                if not sid.startswith("CATEGORY") and sid not in candidates:
+                    candidates.append(sid)
+        except Exception:
+            pass
+
+    return candidates[:5]
+
+
+def _load_world_bank_indicators() -> list[tuple[str, str]]:
+    global _WB_INDICATOR_CACHE
+    if _WB_INDICATOR_CACHE is not None:
+        return _WB_INDICATOR_CACHE
+    try:
+        r = requests.get(
+            "https://api.worldbank.org/v2/indicator",
+            params={"format": "json", "per_page": 20000},
+            timeout=12,
+        )
+        r.raise_for_status()
+        payload = r.json()
+        if isinstance(payload, list) and len(payload) >= 2 and isinstance(payload[1], list):
+            items: list[tuple[str, str]] = []
+            for row in payload[1]:
+                code = str(row.get("id", "")).strip()
+                name = str(row.get("name", "")).strip()
+                if code and name:
+                    items.append((code, name))
+            _WB_INDICATOR_CACHE = items
+            return items
+    except Exception:
+        pass
+    _WB_INDICATOR_CACHE = []
+    return []
+
+
+def _resolve_wb_country(region: str) -> str:
+    reg = (region or "").strip().upper()
+    mapping = {
+        "US": "USA",
+        "USA": "USA",
+        "UNITED STATES": "USA",
+        "DE": "DEU",
+        "GERMANY": "DEU",
+        "UK": "GBR",
+        "UNITED KINGDOM": "GBR",
+        "FR": "FRA",
+        "FRANCE": "FRA",
+        "JP": "JPN",
+        "JAPAN": "JPN",
+        "IN": "IND",
+        "INDIA": "IND",
+        "CN": "CHN",
+        "CHINA": "CHN",
+        "WORLD": "WLD",
+        "GLOBAL": "WLD",
+    }
+    if reg in mapping:
+        return mapping[reg]
+    if len(reg) == 3 and reg.isalpha():
+        return reg
+    return "WLD"
+
+
+def _fetch_world_bank_series(label: str, region: str, start_date: str = "2000-01-01") -> tuple[str, pd.Series] | None:
+    tokens = [
+        w for w in re.findall(r"[A-Za-z0-9]+", label.lower())
+        if len(w) >= 3 and w not in _STOPWORDS
+    ]
+    if not tokens:
+        return None
+    catalog = _load_world_bank_indicators()
+    if not catalog:
+        return None
+
+    scored: list[tuple[int, str, str]] = []
+    for code, name in catalog:
+        low = name.lower()
+        hits = sum(1 for tok in tokens if tok in low)
+        if hits > 0:
+            # Prefer cleaner indicator codes without long sub-breakdowns
+            score = hits * 10 - len(code)
+            scored.append((score, code, name))
+    scored.sort(reverse=True)
+
+    country = _resolve_wb_country(region)
+    for _, code, name in scored[:5]:
+        try:
+            r = requests.get(
+                f"https://api.worldbank.org/v2/country/{country}/indicator/{code}",
+                params={"format": "json", "per_page": 100},
+                timeout=8,
+            )
+            r.raise_for_status()
+            data = r.json()
+            if not (isinstance(data, list) and len(data) >= 2 and isinstance(data[1], list)):
+                continue
+            pairs: list[tuple[pd.Timestamp, float]] = []
+            for obs in data[1]:
+                val = obs.get("value")
+                yr = str(obs.get("date", "")).strip()
+                if val is not None and yr.isdigit():
+                    pairs.append((pd.Timestamp(f"{yr}-12-31"), float(val)))
+            if len(pairs) < 6:
+                continue
+            s = pd.Series([v for _, v in pairs], index=pd.DatetimeIndex([d for d, _ in pairs]))
+            aligned = _to_monthly_stationary(s, series_tag=f"{code}_{name}", start_date=start_date)
+            if aligned is not None:
+                return f"WB:{code} ({country})", aligned
+        except Exception:
+            continue
+    return None
 
 
 def build_nodes_and_data(claim: dict[str, Any]) -> tuple[
@@ -344,6 +503,7 @@ def build_nodes_and_data(claim: dict[str, Any]) -> tuple[
     mediators = [str(m) for m in claim.get("mediators", []) if str(m).strip()][:2] or ["Intermediate Channel"]
     treatment_label = str(claim.get("treatment", "Treatment")).strip()
     outcome_label = str(claim.get("outcome", "Outcome")).strip()
+    region_str = str(claim.get("region", "WLD")).strip()
     fred_map: dict[str, str] = claim.get("fred_candidates", {}) or {}
 
     for i, lbl in enumerate(confounders):
@@ -381,43 +541,82 @@ def build_nodes_and_data(claim: dict[str, Any]) -> tuple[
     indicator_rows: list[dict[str, str]] = []
 
     for spec in node_specs:
+        lbl = spec["label"]
         sid = spec["series_id"]
-        fetched = _fetch_fred_monthly_series(sid) if sid else None
+        fetched: pd.Series | None = None
+        matched_source = ""
+        matched_status = ""
+
+        # 1) Explicit FRED candidate ID
+        if sid:
+            fetched = _fetch_fred_series(sid)
+            if fetched is not None:
+                matched_status = "REAL (Live FRED)"
+                matched_source = f"FRED ({sid.upper()})"
+
+        # 2) Dynamic FRED search by concept keywords
+        if fetched is None:
+            for cand_id in _search_fred_candidates(lbl):
+                fetched = _fetch_fred_series(cand_id)
+                if fetched is not None:
+                    matched_status = "REAL (Live FRED)"
+                    matched_source = f"FRED ({cand_id.upper()})"
+                    break
+
+        # 3) Dynamic World Bank v2 indicator lookup
+        if fetched is None:
+            wb_res = _fetch_world_bank_series(lbl, region_str)
+            if wb_res is not None:
+                wb_code_desc, fetched = wb_res
+                matched_status = "REAL (Live World Bank)"
+                matched_source = wb_code_desc
+
         if fetched is not None:
             real_series[spec["id"]] = fetched
-            status = "REAL (Live FRED)"
-            source = f"FRED ({sid.upper()})"
-            details = f"Fetched {len(fetched)} monthly observations from FRED"
+            provenance_rows.append({
+                "Node": spec["id"],
+                "Concept": lbl,
+                "Role": spec["role"],
+                "Data Status": matched_status,
+                "Provenance": f"Fetched {len(fetched)} monthly-aligned observations from {matched_source}",
+            })
+            indicator_rows.append({
+                "Node": spec["id"],
+                "Role": spec["role"],
+                "Indicator": lbl,
+                "Source": matched_source,
+                "Data Type": matched_status,
+                "Lags": "t-1..t-4",
+            })
         else:
             status = "SYNTHETIC / MODELED"
-            source = "Synthetic Generator"
             details = (
-                f"FRED series '{sid}' unavailable; generated synthetic series"
+                f"No matching live FRED or World Bank series for '{lbl}' (candidate '{sid}'); modeled synthetically"
                 if sid
-                else "No FRED series mapped; generated synthetic series"
+                else f"No matching live FRED or World Bank series for '{lbl}'; modeled synthetically"
             )
-        provenance_rows.append({
-            "Node": spec["id"],
-            "Concept": spec["label"],
-            "Role": spec["role"],
-            "Data Status": status,
-            "Provenance": details,
-        })
-        indicator_rows.append({
-            "Node": spec["id"],
-            "Role": spec["role"],
-            "Indicator": spec["label"],
-            "Source": source,
-            "Data Type": status,
-            "Lags": "t-1..t-4",
-        })
+            provenance_rows.append({
+                "Node": spec["id"],
+                "Concept": lbl,
+                "Role": spec["role"],
+                "Data Status": status,
+                "Provenance": details,
+            })
+            indicator_rows.append({
+                "Node": spec["id"],
+                "Role": spec["role"],
+                "Indicator": lbl,
+                "Source": "Synthetic Generator",
+                "Data Type": status,
+                "Lags": "t-1..t-4",
+            })
 
     if real_series:
         base_df = pd.DataFrame(real_series).dropna(how="all").sort_index()
         if len(base_df) < 36:
-            base_df = base_df.reindex(pd.date_range("2005-01-31", periods=180, freq="ME"))
+            base_df = base_df.reindex(pd.date_range("2000-01-31", periods=240, freq="ME"))
     else:
-        base_df = pd.DataFrame(index=pd.date_range("2005-01-31", periods=180, freq="ME"))
+        base_df = pd.DataFrame(index=pd.date_range("2000-01-31", periods=240, freq="ME"))
 
     rng = np.random.default_rng(42)
     n = len(base_df)
@@ -427,7 +626,7 @@ def build_nodes_and_data(claim: dict[str, Any]) -> tuple[
         nid = spec["id"]
         if nid in real_series:
             s_aligned = real_series[nid].reindex(base_df.index)
-            if s_aligned.notna().sum() >= 24:
+            if s_aligned.notna().sum() >= 20:
                 cols_data[nid] = s_aligned.interpolate(limit_direction="both").fillna(0.0).to_numpy(dtype=np.float64)
                 continue
             for row in provenance_rows:
@@ -460,7 +659,7 @@ def build_nodes_and_data(claim: dict[str, Any]) -> tuple[
     real_count = sum(1 for r in provenance_rows if r["Data Status"].startswith("REAL"))
     syn_count = len(provenance_rows) - real_count
     note = (
-        f"{real_count} of {len(provenance_rows)} series use REAL live FRED data; "
+        f"{real_count} of {len(provenance_rows)} series use REAL live data (FRED / World Bank); "
         f"{syn_count} series are explicitly SYNTHETIC / MODELED."
     )
     return node_specs, ind_df, ts_df, prov_df, note
@@ -754,7 +953,7 @@ def run_full_causal_workflow(
     _ = (claim.get("confounders"), claim.get("mediators"))
 
     log(3, "Step 3/8 — Mapping roles to indicators and candidate series...")
-    log(4, "Step 4/8 — Fetching real FRED data and flagging synthetic series...")
+    log(4, "Step 4/8 — Fetching real FRED / World Bank data and flagging synthetic series...")
     node_specs, indicators_df, ts_df, prov_df, data_note = build_nodes_and_data(claim)
 
     log(5, "Step 5/8 — Constructing causal DAG and validating acyclicity...")
