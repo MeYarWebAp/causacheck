@@ -1,3 +1,10 @@
+from __future__ import annotations
+
+from dataclasses import dataclass
+from typing import Any, Callable
+
+import pandas as pd
+
 # ---------------------------------------------------------------------------
 # Revised Human-in-the-Loop Multi-Gate Causal & Temporal GNN Pipeline
 # ---------------------------------------------------------------------------
@@ -108,7 +115,7 @@ def build_dag_from_specs(
             edges.append((m, o, "Related -> Depending"))
 
     nodes = [n["id"] for n in node_specs]
-    adj = {u: [] for u in nodes}
+    adj: dict[str, list[str]] = {u: [] for u in nodes}
     for u, v, _ in edges:
         adj[u].append(v)
 
@@ -201,7 +208,9 @@ def expand_domain_variables(
             str(x).strip() for x in llm_data.get("affecting_variables", []) if str(x).strip()
         ][:2] or ["Macroeconomic & Demographic Context"]
         affected = [
-            str(x).strip() for x in llm_data.get("affected_or_mediating_variables", []) if str(x).strip()
+            str(x).strip()
+            for x in llm_data.get("affected_or_mediating_variables", [])
+            if str(x).strip()
         ][:2] or ["Intermediate Structural Channel"]
         extra_terms = [
             str(x).strip() for x in llm_data.get("extra_search_terms", []) if str(x).strip()
@@ -225,7 +234,7 @@ def expand_domain_variables(
 
     for idx, lbl in enumerate(affecting):
         domain_vars.append({
-            "id": _slug_node(lbl, f"Affecting_{idx+1}", used_ids),
+            "id": _slug_node(lbl, f"Affecting_{idx + 1}", used_ids),
             "label": lbl,
             "role": "Confounder",
             "relation": "Affects influencing / depending variable",
@@ -242,7 +251,7 @@ def expand_domain_variables(
 
     for idx, lbl in enumerate(affected):
         domain_vars.append({
-            "id": _slug_node(lbl, f"Affected_{idx+1}", used_ids),
+            "id": _slug_node(lbl, f"Affected_{idx + 1}", used_ids),
             "label": lbl,
             "role": "Mediator",
             "relation": "Affected by influencing / shapes depending variable",
@@ -296,7 +305,10 @@ def discover_proxies_and_available_dag(
         claim, all_cands, max_checks=16, max_seconds=8.0
     )
 
-    pool = [_enrich_candidate_metadata(c, claim) for c in (accessible_all or accessible_s1 or all_cands)]
+    pool = [
+        _enrich_candidate_metadata(c, claim)
+        for c in (accessible_all or accessible_s1 or all_cands)
+    ]
     used_keys: set[tuple[str, str]] = set()
     for spec in node_specs:
         best_sc = -999.0
@@ -367,9 +379,15 @@ def discover_proxies_and_available_dag(
         mapping_rows.append({
             "Domain Variable": cm.get("prompt_variable", s["label"]),
             "Role": cm.get("role", s["role"]),
-            "Proxy / Dataset Source": cm.get("dataset_source", "None") if has_real else "None (No real proxy)",
+            "Proxy / Dataset Source": (
+                cm.get("dataset_source", "None") if has_real else "None (No real proxy)"
+            ),
             "Dataset Column ID": cm.get("dataset_column_id", "None") if has_real else "—",
-            "Proxy Indicator Title": cm.get("dataset_indicator_title", "") if has_real else "No confirmed real series in cohort",
+            "Proxy Indicator Title": (
+                cm.get("dataset_indicator_title", "")
+                if has_real
+                else "No confirmed real series in cohort"
+            ),
             "Cohort Region": s.get("effective_region", cm.get("cohort_region", "Unavailable")),
             "Metadata Match": cm.get("match_method", ""),
             "Score": cm.get("match_score", 0.0),
@@ -427,15 +445,19 @@ def compute_shap_and_graph_explainer(
     id_to_label = {n["id"]: n["label"] for n in node_specs}
     graph_exp_rows: list[dict[str, Any]] = []
     for _, r in edge_xai_df.iterrows():
-        edge_raw = str(r["Edge"])
-        parts = [p.strip() for p in edge_raw.split("->")]
-        u_lbl = id_to_label.get(parts[0], parts[0]) if len(parts) == 2 else edge_raw
-        v_lbl = id_to_label.get(parts[1], parts[1]) if len(parts) == 2 else ""
+        edge_raw = str(r.get("Edge", ""))
+        parts = [p.strip() for p in edge_raw.split("->", 1)]
+        if len(parts) == 2 and parts[0] and parts[1]:
+            u_lbl = id_to_label.get(parts[0], parts[0])
+            v_lbl = id_to_label.get(parts[1], parts[1])
+            plain_path = f"{u_lbl} -> {v_lbl}"
+        else:
+            plain_path = edge_raw
         graph_exp_rows.append({
-            "Pathway (Plain)": f"{u_lbl} -> {v_lbl}" if len(parts) == 2 else edge_raw,
+            "Pathway (Plain)": plain_path,
             "Graph Edge": edge_raw,
-            "Causal Role": r["Channel / Role"],
-            "Graph Explainer Importance": r["Edge Sensitivity (|Δ Pred|)"],
+            "Causal Role": r.get("Channel / Role", ""),
+            "Graph Explainer Importance": r.get("Edge Sensitivity (|Δ Pred|)", 0.0),
         })
     graph_explainer_df = pd.DataFrame(graph_exp_rows)
     metrics["xai_method"] = "SHAP / Gradient-Input Attribution + Graph Explainer Edge Attribution"
