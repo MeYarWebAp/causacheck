@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 from dataclasses import dataclass
 from io import StringIO
 from typing import Any, Callable
@@ -27,6 +28,11 @@ STEP_DEFINITIONS: list[tuple[int, str, str]] = [
 ]
 
 _WB_INDICATOR_CACHE: list[tuple[str, str]] | None = None
+
+_CACHE_TTL_SECONDS = 3600.0
+_FRED_SEARCH_CACHE: dict[tuple[str, int], tuple[float, list[dict[str, str]]]] = {}
+_WB_CACHE_TS: float = 0.0
+
 
 _STOPWORDS: set[str] = {
     "a", "an", "and", "are", "as", "at", "be", "by", "can", "could", "did",
@@ -181,7 +187,7 @@ def _call_gemini(prompt: str, json_mode: bool = False) -> tuple[str | None, str 
                 "contents": [{"parts": [{"text": prompt}]}],
                 "generationConfig": gen_cfg,
             }
-            r = requests.post(url, json=payload, timeout=20)
+            r = requests.post(url, json=payload, timeout=10)
             r.raise_for_status()
             data = r.json()
             text = (
@@ -322,14 +328,15 @@ def parse_claim(question: str) -> tuple[dict[str, Any], bool]:
 # Step 2: Catalog Discovery (FRED, Eurostat, World Bank & OWID)
 # ---------------------------------------------------------------------------
 def _load_world_bank_indicators() -> list[tuple[str, str]]:
-    global _WB_INDICATOR_CACHE
-    if _WB_INDICATOR_CACHE is not None:
+    global _WB_INDICATOR_CACHE, _WB_CACHE_TS
+    now = time.monotonic()
+    if _WB_INDICATOR_CACHE is not None and (now - _WB_CACHE_TS) < _CACHE_TTL_SECONDS:
         return _WB_INDICATOR_CACHE
     try:
         r = requests.get(
             "https://api.worldbank.org/v2/indicator",
-            params={"format": "json", "per_page": 20000},
-            timeout=12,
+            params={"format": "json", "per_page": 10000},
+            timeout=5,
         )
         r.raise_for_status()
         payload = r.json()
@@ -341,10 +348,14 @@ def _load_world_bank_indicators() -> list[tuple[str, str]]:
                 if code and name:
                     items.append((code, name))
             _WB_INDICATOR_CACHE = items
+            _WB_CACHE_TS = now
             return items
     except Exception:
         pass
+    if _WB_INDICATOR_CACHE is not None:
+        return _WB_INDICATOR_CACHE
     _WB_INDICATOR_CACHE = []
+    _WB_CACHE_TS = now
     return []
 
 
@@ -381,6 +392,12 @@ def _search_fred_catalog(query: str, limit: int = 4) -> list[dict[str, str]]:
     cleaned = " ".join(_extract_keywords(query)[:4])
     if not cleaned:
         return []
+    cache_key = (cleaned, limit)
+    now = time.monotonic()
+    cached = _FRED_SEARCH_CACHE.get(cache_key)
+    if cached and (now - cached[0]) < _CACHE_TTL_SECONDS:
+        return list(cached[1])
+
     found: list[dict[str, str]] = []
     fred_key = _get_fred_api_key()
     if fred_key:
@@ -388,7 +405,7 @@ def _search_fred_catalog(query: str, limit: int = 4) -> list[dict[str, str]]:
             r = requests.get(
                 "https://api.stlouisfed.org/fred/series/search",
                 params={"search_text": cleaned, "api_key": fred_key, "file_type": "json", "limit": limit},
-                timeout=8,
+                timeout=4,
             )
             r.raise_for_status()
             for item in r.json().get("seriess", []):
@@ -403,7 +420,7 @@ def _search_fred_catalog(query: str, limit: int = 4) -> list[dict[str, str]]:
             r = requests.get(
                 "https://fred.stlouisfed.org/tags/series",
                 params={"t": cleaned},
-                timeout=8,
+                timeout=3.5,
                 headers={"User-Agent": "Mozilla/5.0"},
             )
             r.raise_for_status()
@@ -416,6 +433,7 @@ def _search_fred_catalog(query: str, limit: int = 4) -> list[dict[str, str]]:
                         break
         except Exception:
             pass
+    _FRED_SEARCH_CACHE[cache_key] = (now, list(found))
     return found
 
 
@@ -480,7 +498,11 @@ def _search_owid_catalog(query: str, limit: int = 2) -> list[dict[str, str]]:
     ]
 
 
-def discover_catalog_candidates(claim: dict[str, Any]) -> tuple[list[dict[str, str]], pd.DataFrame]:
+def discover_catalog_candidates(
+    claim: dict[str, Any],
+    max_seconds: float = 8.0,
+) -> tuple[list[dict[str, str]], pd.DataFrame]:
+    deadline = time.monotonic() + max_seconds
     terms_raw = claim.get("search_terms", [])
     seed_queries: list[str] = [
         str(claim.get("treatment", "")).strip(),
@@ -493,18 +515,23 @@ def discover_catalog_candidates(claim: dict[str, Any]) -> tuple[list[dict[str, s
     for q in seed_queries:
         if q and q.lower() not in {x.lower() for x in clean_queries}:
             clean_queries.append(q)
-    clean_queries = clean_queries[:6]
+    clean_queries = clean_queries[:5]
 
     candidates: list[dict[str, str]] = []
     seen_keys: set[tuple[str, str]] = set()
     rows: list[dict[str, str]] = []
 
     for q in clean_queries:
+        if time.monotonic() > deadline:
+            break
         q_hits: list[dict[str, str]] = []
         q_hits.extend(_search_eurostat_catalog(q))
-        q_hits.extend(_search_wb_catalog(q, limit=3))
-        q_hits.extend(_search_fred_catalog(q, limit=3))
-        q_hits.extend(_search_owid_catalog(q, limit=2))
+        if time.monotonic() <= deadline:
+            q_hits.extend(_search_wb_catalog(q, limit=3))
+        if time.monotonic() <= deadline:
+            q_hits.extend(_search_owid_catalog(q, limit=2))
+        if time.monotonic() <= deadline and (not q_hits or _get_fred_api_key()):
+            q_hits.extend(_search_fred_catalog(q, limit=3))
 
         for item in q_hits:
             key = (item["source"], item["id"])
@@ -921,6 +948,7 @@ def _proactive_same_cohort_candidates(
         if not toks:
             continue
 
+        # Score catalog candidates that match the established cohort_source
         scored: list[tuple[int, dict[str, str]]] = []
         for cand in catalog_candidates:
             if cand.get("source") != cohort_source:
@@ -1021,10 +1049,12 @@ def fetch_and_align_data(
         if pack is not None:
             fetched_map[spec["id"]] = pack
 
+    # Lock onto a single consistent (database, region) cohort first
     accepted_series, cohort_src, cohort_reg, excluded_notes = _enforce_single_cohort(
         node_specs, fetched_map, region_str
     )
 
+    # Proactive connector pass: only for still-missing specs, and strictly inside the same cohort
     missing_specs = [s for s in node_specs if s["id"] not in accepted_series]
     if missing_specs and cohort_src != "None":
         proactive_hits = _proactive_same_cohort_candidates(
@@ -1264,7 +1294,7 @@ def build_causal_graph(node_specs: list[dict[str, Any]]) -> tuple[list[tuple[str
     for n in node_specs:
         fill = role_colors.get(n["role"], "#F8F9FA")
         src_tag = "REAL" if n.get("is_real") else "SYNTHETIC"
-        lbl = f'{n["label"]}\\n({n["role"]} | {src_tag})'
+        lbl = f'{n["label"]}\n({n["role"]} | {src_tag})'
         dot_lines.append(f'  {n["id"]} [label="{lbl}", fillcolor="{fill}"];')
 
     for u, v, role in edges:

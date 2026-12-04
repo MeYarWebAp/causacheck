@@ -38,9 +38,13 @@ if run_clicked:
     for step_num, title, desc in STEP_DEFINITIONS:
         step_slots[step_num].info(f"**Step {step_num}: {title}** — {desc} *(Pending)*")
 
+    import time as _time
+    _run_start = _time.monotonic()
+
     def on_progress(step_num: int, msg: str) -> None:
+        elapsed = _time.monotonic() - _run_start
         progress_bar.progress(min(max(step_num / len(STEP_DEFINITIONS), 0.0), 1.0))
-        status_box.write(msg)
+        status_box.write(f"[{elapsed:.1f}s] {msg}")
         stepper_placeholder.graphviz_chart(build_pipeline_stepper_dot(active_step=step_num))
         for s_num, s_title, s_desc in STEP_DEFINITIONS:
             if s_num < step_num:
