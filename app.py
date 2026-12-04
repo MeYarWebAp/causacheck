@@ -55,7 +55,7 @@ for key, default in {
 
 question = st.text_input(
     "Enter your causal question",
-    placeholder="e.g., Does more family members lead to higher incomes?",
+    placeholder="e.g., Does urbanization lead to lower fertility?",
 )
 
 if st.button("1. Extract Influencing & Depending Variables", type="primary"):
