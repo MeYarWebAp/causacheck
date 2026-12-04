@@ -35,18 +35,6 @@ _STOPWORDS: set[str] = {
     "which", "who", "why", "will", "with", "would",
 }
 
-_DEMOGRAPHIC_KEYWORDS: set[str] = {
-    "marriage", "marriages", "marrying", "divorce", "divorces", "fertility",
-    "birth", "births", "mortality", "death", "deaths", "population", "age",
-    "household", "family", "demography", "demographic", "union", "cohabitation",
-}
-
-_MACRO_KEYWORDS: set[str] = {
-    "inflation", "cpi", "gdp", "interest", "rate", "fedfunds", "unemployment",
-    "employment", "wage", "wages", "income", "debt", "yield", "treasury",
-    "production", "trade", "exports", "imports", "money", "credit",
-}
-
 _EU_COUNTRIES: dict[str, str] = {
     "AT": "Austria", "BE": "Belgium", "BG": "Bulgaria", "HR": "Croatia",
     "CY": "Cyprus", "CZ": "Czechia", "DK": "Denmark", "EE": "Estonia",
@@ -263,12 +251,12 @@ def _extract_keywords(text: str) -> list[str]:
 def parse_claim(question: str) -> tuple[dict[str, Any], bool]:
     prompt = (
         "Parse this causal claim or research question and return strictly valid JSON with:\n"
-        "- \'question\': string\n"
-        "- \'treatment\': concise label for the proposed cause or intervention\n"
-        "- \'outcome\': concise label for the target outcome\n"
-        "- \'region\': concise region/country/ISO code mentioned or implied, else \'WLD\'\n"
-        "- \'horizon\': concise time scope or \'Monthly\'\n"
-        "- \'search_terms\': list of 3 to 6 concise empirical search keywords/phrases covering treatment, outcome, context & confounders\n"
+        "- 'question': string\n"
+        "- 'treatment': concise label for the proposed cause or intervention\n"
+        "- 'outcome': concise label for the target outcome\n"
+        "- 'region': concise region/country/ISO code mentioned or implied, else 'WLD'\n"
+        "- 'horizon': concise time scope or 'Monthly'\n"
+        "- 'search_terms': list of 3 to 6 concise empirical search keywords/phrases covering treatment, outcome, context & confounders\n"
         f"Input:\n{question}"
     )
     data, err = _call_gemini_json(prompt)
@@ -311,7 +299,7 @@ def parse_claim(question: str) -> tuple[dict[str, Any], bool]:
     if err:
         fallback["llm_error"] = err
     elif data is not None:
-        fallback["llm_error"] = "Gemini JSON missing \'treatment\' or \'outcome\'."
+        fallback["llm_error"] = "Gemini JSON missing 'treatment' or 'outcome'."
     return fallback, False
 
 
@@ -527,17 +515,17 @@ def select_grounded_variables(
     ]
 
     prompt = (
-        "Given the user\'s causal question and the real catalog series discovered across FRED, "
+        "Given the user's causal question and the real catalog series discovered across FRED, "
         "Eurostat, and World Bank, select a causal variable set grounded in real catalog "
-        "series whenever relevant, while preserving the user\'s intended treatment and outcome.\n"
+        "series whenever relevant, while preserving the user's intended treatment and outcome.\n"
         "Return strictly valid JSON with:\n"
-        "- \'treatment_label\': concise label for treatment\n"
-        "- \'outcome_label\': concise label for outcome\n"
-        "- \'confounders\': list of 1 to 2 concise labels (prefer real catalog indicators if applicable)\n"
-        "- \'mediators\': list of 1 to 2 concise labels\n"
-        "- \'bindings\': dict mapping any selected label to an object {\'source\': \'FRED\'|\'Eurostat\'|\'World Bank\', \'id\': \'<series_or_dataset_id>\'} ONLY when it matches that concept\n"
-        f"Question: {claim.get(\'question\')}\n"
-        f"Treatment: {claim.get(\'treatment\')} | Outcome: {claim.get(\'outcome\')} | Region: {claim.get(\'region\')}\n"
+        "- 'treatment_label': concise label for treatment\n"
+        "- 'outcome_label': concise label for outcome\n"
+        "- 'confounders': list of 1 to 2 concise labels (prefer real catalog indicators if applicable)\n"
+        "- 'mediators': list of 1 to 2 concise labels\n"
+        "- 'bindings': dict mapping any selected label to an object {'source': 'FRED'|'Eurostat'|'World Bank', 'id': '<series_or_dataset_id>'} ONLY when it matches that concept\n"
+        f"Question: {claim.get('question')}\n"
+        f"Treatment: {claim.get('treatment')} | Outcome: {claim.get('outcome')} | Region: {claim.get('region')}\n"
         f"Discovered Catalog Series: {json.dumps(catalog_summary)}"
     )
 
@@ -560,7 +548,6 @@ def select_grounded_variables(
         if err:
             claim["grounding_note"] = f"Fallback variable grounding used ({err})"
 
-    # Automatically attach top matching catalog series for labels without explicit bindings
     def _auto_bind(label: str) -> dict[str, str] | None:
         toks = set(_extract_keywords(label))
         if not toks:
@@ -568,7 +555,7 @@ def select_grounded_variables(
         best_score = 0
         best_item: dict[str, str] | None = None
         for cand in catalog_candidates:
-            hay = f"{cand.get(\'name\', \'\')} {cand.get(\'query\', \'\')}".lower()
+            hay = f"{cand.get('name', '')} {cand.get('query', '')}".lower()
             score = sum(1 for t in toks if t in hay)
             if score > best_score:
                 best_score = score
@@ -613,7 +600,7 @@ def select_grounded_variables(
             "Role": s["role"],
             "Grounded Indicator": s["label"],
             "Catalog Binding": (
-                f"{s[\'binding\'][\'source\']}: {s[\'binding\'][\'id\']}"
+                f"{s['binding']['source']}: {s['binding']['id']}"
                 if s.get("binding")
                 else "Unbound (Will synthesize if no live match)"
             ),
@@ -775,18 +762,18 @@ def fetch_and_align_data(
         if isinstance(binding, dict) and binding.get("source") and binding.get("id"):
             fetched = _fetch_for_binding(str(binding["source"]), str(binding["id"]), region_str)
             if fetched is not None:
-                matched_source = f"{binding[\'source\']} ({binding[\'id\']})"
-                matched_status = f"REAL (Live {binding[\'source\']})"
+                matched_source = f"{binding['source']} ({binding['id']})"
+                matched_status = f"REAL (Live {binding['source']})"
 
         if fetched is None:
             toks = set(_extract_keywords(lbl))
             for cand in catalog_candidates:
-                hay = f"{cand.get(\'name\', \'\')} {cand.get(\'query\', \'\')}".lower()
+                hay = f"{cand.get('name', '')} {cand.get('query', '')}".lower()
                 if any(t in hay for t in toks):
                     fetched = _fetch_for_binding(cand["source"], cand["id"], region_str)
                     if fetched is not None:
-                        matched_source = f"{cand[\'source\']} ({cand[\'id\']})"
-                        matched_status = f"REAL (Live {cand[\'source\']})"
+                        matched_source = f"{cand['source']} ({cand['id']})"
+                        matched_status = f"REAL (Live {cand['source']})"
                         break
 
         if fetched is not None:
@@ -814,7 +801,7 @@ def fetch_and_align_data(
                 "Concept": lbl,
                 "Role": spec["role"],
                 "Data Status": "SYNTHETIC / MODELED",
-                "Provenance": f"No live series returned for \'{lbl}\'; modeled synthetically",
+                "Provenance": f"No live series returned for '{lbl}'; modeled synthetically",
             })
             indicator_rows.append({
                 "Node": spec["id"],
@@ -896,12 +883,10 @@ def compute_alignment_diagnostics(
         x = ts_df[nid].to_numpy(dtype=np.float64)
         mean_val = float(np.mean(x))
         std_val = float(np.std(x))
-        # Lag-1 autocorrelation as quick persistence/stationarity indicator
         if len(x) > 2 and std_val > 1e-8:
             ac1 = float(np.corrcoef(x[:-1], x[1:])[0, 1])
         else:
             ac1 = 0.0
-        # Lag-1 correlation of node(t-1) with outcome(t)
         if len(x) > 2 and std_val > 1e-8 and float(np.std(y)) > 1e-8:
             lag1_corr = float(np.corrcoef(x[:-1], y[1:])[0, 1])
         else:
@@ -982,15 +967,15 @@ def build_causal_graph(node_specs: list[dict[str, Any]]) -> tuple[list[tuple[str
     for n in node_specs:
         fill = role_colors.get(n["role"], "#F8F9FA")
         src_tag = "REAL" if n.get("is_real") else "SYNTHETIC"
-        lbl = f\'{n["label"]}\n({n["role"]} | {src_tag})\'
-        dot_lines.append(f\'  {n["id"]} [label="{lbl}", fillcolor="{fill}"];\')
+        lbl = f'{n["label"]}\\n({n["role"]} | {src_tag})'
+        dot_lines.append(f'  {n["id"]} [label="{lbl}", fillcolor="{fill}"];')
 
     for u, v, role in edges:
-        style = f\' [label="{role}"]\'
+        style = f' [label="{role}"]'
         if "Mediator" in role:
-            style = f\' [label="{role}", penwidth=2.0]\'
+            style = f' [label="{role}", penwidth=2.0]'
         elif "Direct" in role:
-            style = f\' [label="{role}", style=dashed]\'
+            style = f' [label="{role}", style=dashed]'
         dot_lines.append(f"  {u} -> {v}{style};")
     dot_lines.append("}")
     return edges, "\n".join(dot_lines)
@@ -1049,7 +1034,7 @@ def train_gnn_and_explain(
     np.random.seed(42)
 
     node_names = [n["id"] for n in node_specs]
-    label_map = {n["id"]: f\'{n["label"]} ({n["role"]}, lags t-1..t-{seq_len})\' for n in node_specs}
+    label_map = {n["id"]: f'{n["label"]} ({n["role"]}, lags t-1..t-{seq_len})' for n in node_specs}
 
     X_np, y_np = _make_lag_windows(df, node_names, seq_len=seq_len)
     split = max(1, int(len(X_np) * 0.8))
@@ -1133,7 +1118,6 @@ def train_gnn_and_explain(
         "Edge Sensitivity (|Δ Pred|)", ascending=False
     )
 
-    # Provenance sensitivity: zero out synthetic non-target inputs to test reliance on synthetic series
     synth_indices = [
         i for i, spec in enumerate(node_specs)
         if not spec.get("is_real") and spec["role"] != "Outcome"
@@ -1149,7 +1133,6 @@ def train_gnn_and_explain(
         synth_shift = 0.0
         synth_note = "All non-target nodes are REAL live series (0 synthetic upstream perturbations)"
 
-    # Perturb treatment node by +0.25 std to inspect local treatment sensitivity
     t_indices = [i for i, spec in enumerate(node_specs) if spec["role"] == "Treatment"]
     if t_indices:
         x_t_shock = X_test_n.clone()
@@ -1205,30 +1188,32 @@ def synthesize_explanation(
             t_score = float(attr_df.loc[match_rows[0], "Attribution Score"])
 
     sens_summary = "; ".join(
-        f"{r[\'Check\']}: {r[\'Metric\']} ({r[\'Interpretation\']})"
+        f"{r['Check']}: {r['Metric']} ({r['Interpretation']})"
         for _, r in sensitivity_df.iterrows()
     )
 
     prompt = (
-        "Summarize these temporal-GNN, diagnostics, and XAI findings for the user\'s question in "
+        "Summarize these temporal-GNN, diagnostics, and XAI findings for the user's question in "
         "clear, cautious English. Explicitly report data provenance (real vs. synthetic), "
         "synthetic reliance, and distinguish graph/predictive sensitivity from causal identification:\n"
-        f"Question: {claim.get(\'question\')}\n"
-        f"Grounded Variables: {json.dumps(claim.get(\'grounded_variables\', {}))}\n"
+        f"Question: {claim.get('question')}\n"
+        f"Grounded Variables: {json.dumps(claim.get('grounded_variables', {}))}\n"
         f"Treatment Attribution Score: {t_score}\n"
         f"Most Sensitive Edge: {top_edge}\n"
         f"Sensitivity Checks: {sens_summary}\n"
-        f"Test RMSE: {metrics.get(\'test_rmse\')}\n"
+        f"Test RMSE: {metrics.get('test_rmse')}\n"
         f"Data Provenance: {data_note}"
     )
     txt, _ = _call_gemini_text(prompt)
     if txt:
         return txt, True
 
+    grounded_treat = claim.get("grounded_variables", {}).get("treatment", claim.get("treatment"))
+    grounded_out = claim.get("grounded_variables", {}).get("outcome", claim.get("outcome"))
     summary = (
-        f"For **{claim.get(\'question\')}** (*Treatment:* {claim.get(\'grounded_variables\', {}).get(\'treatment\', claim.get(\'treatment\'))} -> "
-        f"*Outcome:* {claim.get(\'grounded_variables\', {}).get(\'outcome\', claim.get(\'outcome\'))}), the Temporal GNN reaches a test RMSE of "
-        f"**{metrics[\'test_rmse\']}** (*{metrics[\'attribution_method\']}*). The treatment node "
+        f"For **{claim.get('question')}** (*Treatment:* {grounded_treat} -> "
+        f"*Outcome:* {grounded_out}), the Temporal GNN reaches a test RMSE of "
+        f"**{metrics['test_rmse']}** (*{metrics['attribution_method']}*). The treatment node "
         f"has an attribution score of **{t_score:.4f}**, with highest edge sensitivity along "
         f"**{top_edge}** ({sens_summary}).\n\n"
         f"**Provenance & Causal Caveat:** {data_note} Predictive attribution and sensitivity checks "
