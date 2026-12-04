@@ -16,12 +16,13 @@ import torch.nn as nn
 STEP_DEFINITIONS: list[tuple[int, str, str]] = [
     (1, "Claim Parsing", "Extract treatment, outcome, region & horizon"),
     (2, "Variables", "Identify confounders, treatment, mediators & outcome"),
-    (3, "Proxies & Roles", "Map concepts to empirical series or proxies"),
-    (4, "Data & Provenance", "Fetch real FRED / World Bank series & flag synthetic"),
-    (5, "Causal DAG", "Build directed graph & validate acyclicity"),
-    (6, "Temporal GNN", "Train time-aware PyTorch GNN on N nodes"),
-    (7, "XAI Attribution", "Compute feature & edge sensitivity"),
-    (8, "Synthesis", "Generate calibrated natural-language verdict"),
+    (3, "Proxies & Roles", "Map concepts to empirical indicators or proxies"),
+    (4, "Database Discovery", "Route each indicator to relevant databases & series"),
+    (5, "Data & Provenance", "Fetch live series & flag synthetic/modeled series"),
+    (6, "Causal DAG", "Build directed graph & validate acyclicity"),
+    (7, "Temporal GNN", "Train time-aware PyTorch GNN on N nodes"),
+    (8, "XAI Attribution", "Compute feature & edge sensitivity"),
+    (9, "Synthesis", "Generate calibrated natural-language verdict"),
 ]
 
 _WB_INDICATOR_CACHE: list[tuple[str, str]] | None = None
@@ -34,11 +35,35 @@ _STOPWORDS: set[str] = {
     "which", "who", "why", "will", "with", "would",
 }
 
+_DEMOGRAPHIC_KEYWORDS: set[str] = {
+    "marriage", "marriages", "marrying", "divorce", "divorces", "fertility",
+    "birth", "births", "mortality", "death", "deaths", "population", "age",
+    "household", "family", "demography", "demographic", "union", "cohabitation",
+}
+
+_MACRO_KEYWORDS: set[str] = {
+    "inflation", "cpi", "gdp", "interest", "rate", "fedfunds", "unemployment",
+    "employment", "wage", "wages", "income", "debt", "yield", "treasury",
+    "production", "trade", "exports", "imports", "money", "credit",
+}
+
+_EU_COUNTRIES: dict[str, str] = {
+    "AT": "Austria", "BE": "Belgium", "BG": "Bulgaria", "HR": "Croatia",
+    "CY": "Cyprus", "CZ": "Czechia", "DK": "Denmark", "EE": "Estonia",
+    "FI": "Finland", "FR": "France", "DE": "Germany", "EL": "Greece",
+    "GR": "Greece", "HU": "Hungary", "IE": "Ireland", "IT": "Italy",
+    "LV": "Latvia", "LT": "Lithuania", "LU": "Luxembourg", "MT": "Malta",
+    "NL": "Netherlands", "PL": "Poland", "PT": "Portugal", "RO": "Romania",
+    "SK": "Slovakia", "SI": "Slovenia", "ES": "Spain", "SE": "Sweden",
+    "EU": "European Union", "EU27": "European Union", "EURO": "Euro area",
+}
+
 
 @dataclass
 class WorkflowResult:
     claim: dict[str, Any]
     indicators: pd.DataFrame
+    discovery_df: pd.DataFrame
     timeseries: pd.DataFrame
     provenance_df: pd.DataFrame
     dot_graph: str
@@ -186,11 +211,11 @@ def _call_gemini_text(prompt: str) -> tuple[str | None, str | None]:
     return _call_gemini(prompt, json_mode=False)
 
 
-def build_pipeline_stepper_dot(active_step: int = 8) -> str:
+def build_pipeline_stepper_dot(active_step: int = 9) -> str:
     lines = [
         "digraph PipelineSteps {",
         "  rankdir=LR;",
-        '  node [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=9];',
+        '  node [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=8];',
     ]
     for step_num, title, _ in STEP_DEFINITIONS:
         if step_num < active_step:
@@ -223,6 +248,13 @@ def _slug_node(label: str, fallback: str, used: set[str]) -> str:
     return cand
 
 
+def _extract_keywords(text: str) -> list[str]:
+    return [
+        w for w in re.findall(r"[A-Za-z0-9]+", text.lower())
+        if len(w) >= 3 and w not in _STOPWORDS
+    ]
+
+
 # ---------------------------------------------------------------------------
 # Steps 1 & 2: Generic Claim & Role Extraction (Gemini + Rule Fallback)
 # ---------------------------------------------------------------------------
@@ -234,9 +266,9 @@ def extract_claim_and_variables(question: str) -> tuple[dict[str, Any], bool]:
         "- 'outcome': concise label for the target outcome\n"
         "- 'confounders': list of 1 to 2 concise labels for common causes\n"
         "- 'mediators': list of 1 to 2 concise labels for intermediate channels\n"
-        "- 'region': concise scope (country/region name if mentioned or implied, else 'WLD' or 'USA' or 'Unspecified')\n"
+        "- 'region': concise scope (country/region name or ISO code if mentioned or implied, else 'WLD' or 'USA')\n"
         "- 'horizon': concise time scope or 'Monthly'\n"
-        "- 'fred_candidates': optional dict mapping any label above to a FRED series ID ONLY if you are confident it exists and fits; otherwise omit or set {}\n"
+        "- 'fred_candidates': optional dict mapping any label above to a FRED series ID ONLY if confident\n"
         f"Input:\n{question}"
     )
     data, err = _call_gemini_json(prompt)
@@ -244,7 +276,7 @@ def extract_claim_and_variables(question: str) -> tuple[dict[str, Any], bool]:
         data.setdefault("question", question)
         data.setdefault("confounders", ["Common Cause"])
         data.setdefault("mediators", ["Intermediate Channel"])
-        data.setdefault("region", "Unspecified")
+        data.setdefault("region", "WLD")
         data.setdefault("horizon", "Monthly")
         data.setdefault("fred_candidates", {})
         return data, True
@@ -274,7 +306,7 @@ def extract_claim_and_variables(question: str) -> tuple[dict[str, Any], bool]:
         "outcome": outcome,
         "confounders": ["Common Cause"],
         "mediators": ["Intermediate Channel"],
-        "region": "Unspecified",
+        "region": "WLD",
         "horizon": "Monthly",
         "fred_candidates": {},
     }
@@ -286,7 +318,63 @@ def extract_claim_and_variables(question: str) -> tuple[dict[str, Any], bool]:
 
 
 # ---------------------------------------------------------------------------
-# Steps 3 & 4: Multi-Source Lookup (FRED + World Bank) & Provenance Tracking
+# Step 3: Node Schema & Indicator Mapping
+# ---------------------------------------------------------------------------
+def build_node_schema(claim: dict[str, Any]) -> tuple[list[dict[str, Any]], pd.DataFrame]:
+    used_ids: set[str] = set()
+    node_specs: list[dict[str, Any]] = []
+
+    confounders = [str(c) for c in claim.get("confounders", []) if str(c).strip()][:2] or ["Common Cause"]
+    mediators = [str(m) for m in claim.get("mediators", []) if str(m).strip()][:2] or ["Intermediate Channel"]
+    treatment_label = str(claim.get("treatment", "Treatment")).strip()
+    outcome_label = str(claim.get("outcome", "Outcome")).strip()
+    fred_map: dict[str, str] = claim.get("fred_candidates", {}) or {}
+
+    for i, lbl in enumerate(confounders):
+        node_specs.append({
+            "id": _slug_node(lbl, f"Conf_{i+1}", used_ids),
+            "label": lbl,
+            "role": "Confounder",
+            "series_id": str(fred_map.get(lbl, "")).strip(),
+        })
+
+    node_specs.append({
+        "id": _slug_node(treatment_label, "Treatment", used_ids),
+        "label": treatment_label,
+        "role": "Treatment",
+        "series_id": str(fred_map.get(treatment_label, "")).strip(),
+    })
+
+    for i, lbl in enumerate(mediators):
+        node_specs.append({
+            "id": _slug_node(lbl, f"Med_{i+1}", used_ids),
+            "label": lbl,
+            "role": "Mediator",
+            "series_id": str(fred_map.get(lbl, "")).strip(),
+        })
+
+    node_specs.append({
+        "id": _slug_node(outcome_label, "Outcome", used_ids),
+        "label": outcome_label,
+        "role": "Outcome",
+        "series_id": str(fred_map.get(outcome_label, "")).strip(),
+    })
+
+    ind_df = pd.DataFrame([
+        {
+            "Node": s["id"],
+            "Role": s["role"],
+            "Indicator": s["label"],
+            "Initial Candidate": s["series_id"] or "Pending Database Discovery",
+            "Lags": "t-1..t-4",
+        }
+        for s in node_specs
+    ])
+    return node_specs, ind_df
+
+
+# ---------------------------------------------------------------------------
+# Step 4: Database Discovery (Route Indicators to Relevant Databases & Series)
 # ---------------------------------------------------------------------------
 def _to_monthly_stationary(s: pd.Series, series_tag: str = "", start_date: str = "2000-01-01") -> pd.Series | None:
     s = s.dropna().sort_index()
@@ -341,10 +429,7 @@ def _fetch_fred_series(series_id: str, start_date: str = "2000-01-01") -> pd.Ser
 
 
 def _search_fred_candidates(label: str) -> list[str]:
-    keywords = [
-        w for w in re.findall(r"[A-Za-z0-9]+", label.lower())
-        if len(w) >= 3 and w not in _STOPWORDS
-    ]
+    keywords = _extract_keywords(label)
     if not keywords:
         return []
     query = " ".join(keywords[:4])
@@ -414,23 +499,14 @@ def _load_world_bank_indicators() -> list[tuple[str, str]]:
 def _resolve_wb_country(region: str) -> str:
     reg = (region or "").strip().upper()
     mapping = {
-        "US": "USA",
-        "USA": "USA",
-        "UNITED STATES": "USA",
-        "DE": "DEU",
-        "GERMANY": "DEU",
-        "UK": "GBR",
-        "UNITED KINGDOM": "GBR",
-        "FR": "FRA",
-        "FRANCE": "FRA",
-        "JP": "JPN",
-        "JAPAN": "JPN",
-        "IN": "IND",
-        "INDIA": "IND",
-        "CN": "CHN",
-        "CHINA": "CHN",
-        "WORLD": "WLD",
-        "GLOBAL": "WLD",
+        "US": "USA", "USA": "USA", "UNITED STATES": "USA",
+        "DE": "DEU", "GERMANY": "DEU", "DEUTSCHLAND": "DEU",
+        "UK": "GBR", "UNITED KINGDOM": "GBR",
+        "FR": "FRA", "FRANCE": "FRA",
+        "JP": "JPN", "JAPAN": "JPN",
+        "IN": "IND", "INDIA": "IND",
+        "CN": "CHN", "CHINA": "CHN",
+        "WORLD": "WLD", "GLOBAL": "WLD", "UNSPECIFIED": "WLD",
     }
     if reg in mapping:
         return mapping[reg]
@@ -439,137 +515,226 @@ def _resolve_wb_country(region: str) -> str:
     return "WLD"
 
 
-def _fetch_world_bank_series(label: str, region: str, start_date: str = "2000-01-01") -> tuple[str, pd.Series] | None:
-    tokens = [
-        w for w in re.findall(r"[A-Za-z0-9]+", label.lower())
-        if len(w) >= 3 and w not in _STOPWORDS
-    ]
+def _discover_wb_candidates(label: str, limit: int = 4) -> list[tuple[str, str]]:
+    tokens = _extract_keywords(label)
     if not tokens:
-        return None
+        return []
     catalog = _load_world_bank_indicators()
     if not catalog:
-        return None
-
+        return []
     scored: list[tuple[int, str, str]] = []
     for code, name in catalog:
         low = name.lower()
         hits = sum(1 for tok in tokens if tok in low)
         if hits > 0:
-            # Prefer cleaner indicator codes without long sub-breakdowns
             score = hits * 10 - len(code)
             scored.append((score, code, name))
     scored.sort(reverse=True)
+    return [(code, name) for _, code, name in scored[:limit]]
 
-    country = _resolve_wb_country(region)
-    for _, code, name in scored[:5]:
-        try:
-            r = requests.get(
-                f"https://api.worldbank.org/v2/country/{country}/indicator/{code}",
-                params={"format": "json", "per_page": 100},
-                timeout=8,
-            )
-            r.raise_for_status()
-            data = r.json()
-            if not (isinstance(data, list) and len(data) >= 2 and isinstance(data[1], list)):
-                continue
-            pairs: list[tuple[pd.Timestamp, float]] = []
-            for obs in data[1]:
-                val = obs.get("value")
-                yr = str(obs.get("date", "")).strip()
-                if val is not None and yr.isdigit():
-                    pairs.append((pd.Timestamp(f"{yr}-12-31"), float(val)))
-            if len(pairs) < 6:
-                continue
-            s = pd.Series([v for _, v in pairs], index=pd.DatetimeIndex([d for d, _ in pairs]))
-            aligned = _to_monthly_stationary(s, series_tag=f"{code}_{name}", start_date=start_date)
-            if aligned is not None:
-                return f"WB:{code} ({country})", aligned
-        except Exception:
-            continue
+
+def _fetch_wb_indicator_series(code: str, country: str, start_date: str = "2000-01-01") -> pd.Series | None:
+    try:
+        r = requests.get(
+            f"https://api.worldbank.org/v2/country/{country}/indicator/{code}",
+            params={"format": "json", "per_page": 100},
+            timeout=8,
+        )
+        r.raise_for_status()
+        data = r.json()
+        if not (isinstance(data, list) and len(data) >= 2 and isinstance(data[1], list)):
+            return None
+        pairs: list[tuple[pd.Timestamp, float]] = []
+        for obs in data[1]:
+            val = obs.get("value")
+            yr = str(obs.get("date", "")).strip()
+            if val is not None and yr.isdigit():
+                pairs.append((pd.Timestamp(f"{yr}-12-31"), float(val)))
+        if len(pairs) < 6:
+            return None
+        s = pd.Series([v for _, v in pairs], index=pd.DatetimeIndex([d for d, _ in pairs]))
+        return _to_monthly_stationary(s, series_tag=code, start_date=start_date)
+    except Exception:
+        return None
+
+
+def _discover_eurostat_dataset(label: str) -> str | None:
+    tokens = set(_extract_keywords(label))
+    if not tokens:
+        return None
+    if tokens & {"divorce", "divorces"}:
+        return "demo_ndivind"
+    if tokens & {"marriage", "marriages", "marrying", "union"}:
+        if "age" in tokens:
+            return "demo_nsinagec"
+        return "demo_nind"
+    if tokens & {"fertility", "birth", "births"}:
+        return "demo_fer"
+    if tokens & {"mortality", "death", "deaths"}:
+        return "demo_mor"
+    if tokens & {"population", "demography", "demographic"}:
+        return "demo_ind"
     return None
 
 
-def build_nodes_and_data(claim: dict[str, Any]) -> tuple[
-    list[dict[str, str]],
-    pd.DataFrame,
-    pd.DataFrame,
-    pd.DataFrame,
-    str,
-]:
-    used_ids: set[str] = set()
-    node_specs: list[dict[str, str]] = []
+def _resolve_eurostat_geo(region: str) -> str:
+    reg = (region or "").strip().upper()
+    if reg in _EU_COUNTRIES:
+        return reg
+    for code, name in _EU_COUNTRIES.items():
+        if name.lower() in reg.lower():
+            return code
+    return "EU27_2020"
 
-    confounders = [str(c) for c in claim.get("confounders", []) if str(c).strip()][:2] or ["Common Cause"]
-    mediators = [str(m) for m in claim.get("mediators", []) if str(m).strip()][:2] or ["Intermediate Channel"]
-    treatment_label = str(claim.get("treatment", "Treatment")).strip()
-    outcome_label = str(claim.get("outcome", "Outcome")).strip()
+
+def _fetch_eurostat_series(dataset_code: str, region: str, start_date: str = "2000-01-01") -> pd.Series | None:
+    geo = _resolve_eurostat_geo(region)
+    try:
+        r = requests.get(
+            f"https://ec.europa.eu/eurostat/api/dissemination/statistics/1.0/data/{dataset_code}",
+            params={"geo": geo, "sinceTimePeriod": "2000"},
+            timeout=10,
+        )
+        r.raise_for_status()
+        payload = r.json()
+        values: dict[str, Any] = payload.get("value", {})
+        time_idx: dict[str, int] = (
+            payload.get("dimension", {}).get("time", {}).get("category", {}).get("index", {})
+        )
+        if not values or not time_idx:
+            return None
+        inv_time = {idx: period for period, idx in time_idx.items()}
+        pairs: list[tuple[pd.Timestamp, float]] = []
+        for k, v in values.items():
+            if v is None:
+                continue
+            try:
+                pos = int(k)
+            except ValueError:
+                continue
+            period = inv_time.get(pos, "")
+            m = re.match(r"^(\d{4})(?:-(\d{2}))?", period)
+            if m:
+                yr = int(m.group(1))
+                mo = int(m.group(2)) if m.group(2) else 12
+                end_day = pd.Timestamp(yr, mo, 1) + pd.offsets.MonthEnd(0)
+                pairs.append((end_day, float(v)))
+        if len(pairs) < 6:
+            return None
+        s = pd.Series([v for _, v in pairs], index=pd.DatetimeIndex([d for d, _ in pairs]))
+        return _to_monthly_stationary(s, series_tag=dataset_code, start_date=start_date)
+    except Exception:
+        return None
+
+
+def discover_databases_for_nodes(
+    node_specs: list[dict[str, Any]],
+    region: str,
+) -> tuple[list[dict[str, Any]], pd.DataFrame]:
+    wb_country = _resolve_wb_country(region)
+    discovery_rows: list[dict[str, str]] = []
+
+    for spec in node_specs:
+        lbl = spec["label"]
+        tokens = set(_extract_keywords(lbl))
+        explicit_fred = str(spec.get("series_id", "")).strip()
+        euro_ds = _discover_eurostat_dataset(lbl)
+        wb_cands = _discover_wb_candidates(lbl, limit=3)
+        fred_cands = [explicit_fred] if explicit_fred else _search_fred_candidates(lbl)
+
+        is_demo = bool(tokens & _DEMOGRAPHIC_KEYWORDS) or bool(euro_ds)
+        is_macro = bool(tokens & _MACRO_KEYWORDS) or bool(explicit_fred)
+
+        ranked_sources: list[str] = []
+        if is_demo:
+            if euro_ds:
+                ranked_sources.append(f"Eurostat ({euro_ds})")
+            if wb_cands:
+                ranked_sources.append(f"World Bank ({wb_cands[0][0]})")
+            if fred_cands:
+                ranked_sources.append(f"FRED ({fred_cands[0]})")
+            ranked_sources.append("OECD Family/Social (Reference)")
+        elif is_macro:
+            if fred_cands:
+                ranked_sources.append(f"FRED ({fred_cands[0]})")
+            if wb_cands:
+                ranked_sources.append(f"World Bank ({wb_cands[0][0]})")
+        else:
+            if wb_cands:
+                ranked_sources.append(f"World Bank ({wb_cands[0][0]})")
+            if fred_cands:
+                ranked_sources.append(f"FRED ({fred_cands[0]})")
+            if euro_ds:
+                ranked_sources.append(f"Eurostat ({euro_ds})")
+
+        if not ranked_sources:
+            ranked_sources.append("None Matched -> Synthetic Modeled")
+
+        spec["discovery"] = {
+            "fred_candidates": fred_cands,
+            "wb_candidates": [c for c, _ in wb_cands],
+            "wb_country": wb_country,
+            "eurostat_dataset": euro_ds,
+            "selected_databases": ranked_sources,
+        }
+
+        discovery_rows.append({
+            "Node": spec["id"],
+            "Indicator": lbl,
+            "Domain Route": "Demographic / Social" if is_demo else ("Macro / Financial" if is_macro else "General Empirical"),
+            "Selected Databases": " -> ".join(ranked_sources),
+            "Candidate IDs": ", ".join(
+                ([f"FRED:{x}" for x in fred_cands[:2]] + [f"WB:{c}" for c, _ in wb_cands[:2]] + ([f"ESTAT:{euro_ds}"] if euro_ds else []))
+            ) or "None",
+        })
+
+    return node_specs, pd.DataFrame(discovery_rows)
+
+
+# ---------------------------------------------------------------------------
+# Step 5: Data Retrieval & Provenance Tracking
+# ---------------------------------------------------------------------------
+def fetch_and_align_data(
+    claim: dict[str, Any],
+    node_specs: list[dict[str, Any]],
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, str]:
     region_str = str(claim.get("region", "WLD")).strip()
-    fred_map: dict[str, str] = claim.get("fred_candidates", {}) or {}
-
-    for i, lbl in enumerate(confounders):
-        node_specs.append({
-            "id": _slug_node(lbl, f"Conf_{i+1}", used_ids),
-            "label": lbl,
-            "role": "Confounder",
-            "series_id": str(fred_map.get(lbl, "")).strip(),
-        })
-
-    node_specs.append({
-        "id": _slug_node(treatment_label, "Treatment", used_ids),
-        "label": treatment_label,
-        "role": "Treatment",
-        "series_id": str(fred_map.get(treatment_label, "")).strip(),
-    })
-
-    for i, lbl in enumerate(mediators):
-        node_specs.append({
-            "id": _slug_node(lbl, f"Med_{i+1}", used_ids),
-            "label": lbl,
-            "role": "Mediator",
-            "series_id": str(fred_map.get(lbl, "")).strip(),
-        })
-
-    node_specs.append({
-        "id": _slug_node(outcome_label, "Outcome", used_ids),
-        "label": outcome_label,
-        "role": "Outcome",
-        "series_id": str(fred_map.get(outcome_label, "")).strip(),
-    })
-
     real_series: dict[str, pd.Series] = {}
     provenance_rows: list[dict[str, str]] = []
     indicator_rows: list[dict[str, str]] = []
 
     for spec in node_specs:
         lbl = spec["label"]
-        sid = spec["series_id"]
+        disc = spec.get("discovery", {})
+        fred_cands: list[str] = disc.get("fred_candidates", [])
+        wb_cands: list[str] = disc.get("wb_candidates", [])
+        wb_country: str = disc.get("wb_country", _resolve_wb_country(region_str))
+        euro_ds: str | None = disc.get("eurostat_dataset")
+
         fetched: pd.Series | None = None
         matched_source = ""
         matched_status = ""
 
-        # 1) Explicit FRED candidate ID
-        if sid:
+        for sid in fred_cands:
             fetched = _fetch_fred_series(sid)
             if fetched is not None:
                 matched_status = "REAL (Live FRED)"
                 matched_source = f"FRED ({sid.upper()})"
+                break
 
-        # 2) Dynamic FRED search by concept keywords
-        if fetched is None:
-            for cand_id in _search_fred_candidates(lbl):
-                fetched = _fetch_fred_series(cand_id)
+        if fetched is None and euro_ds:
+            fetched = _fetch_eurostat_series(euro_ds, region_str)
+            if fetched is not None:
+                matched_status = "REAL (Live Eurostat)"
+                matched_source = f"Eurostat ({euro_ds}, {_resolve_eurostat_geo(region_str)})"
+
+        if fetched is None and wb_cands:
+            for wb_code in wb_cands:
+                fetched = _fetch_wb_indicator_series(wb_code, wb_country)
                 if fetched is not None:
-                    matched_status = "REAL (Live FRED)"
-                    matched_source = f"FRED ({cand_id.upper()})"
+                    matched_status = "REAL (Live World Bank)"
+                    matched_source = f"World Bank ({wb_code}, {wb_country})"
                     break
-
-        # 3) Dynamic World Bank v2 indicator lookup
-        if fetched is None:
-            wb_res = _fetch_world_bank_series(lbl, region_str)
-            if wb_res is not None:
-                wb_code_desc, fetched = wb_res
-                matched_status = "REAL (Live World Bank)"
-                matched_source = wb_code_desc
 
         if fetched is not None:
             real_series[spec["id"]] = fetched
@@ -590,17 +755,13 @@ def build_nodes_and_data(claim: dict[str, Any]) -> tuple[
             })
         else:
             status = "SYNTHETIC / MODELED"
-            details = (
-                f"No matching live FRED or World Bank series for '{lbl}' (candidate '{sid}'); modeled synthetically"
-                if sid
-                else f"No matching live FRED or World Bank series for '{lbl}'; modeled synthetically"
-            )
+            tried = ", ".join(disc.get("selected_databases", [])) or "FRED / Eurostat / World Bank"
             provenance_rows.append({
                 "Node": spec["id"],
                 "Concept": lbl,
                 "Role": spec["role"],
                 "Data Status": status,
-                "Provenance": details,
+                "Provenance": f"No live series returned from [{tried}]; modeled synthetically",
             })
             indicator_rows.append({
                 "Node": spec["id"],
@@ -659,16 +820,16 @@ def build_nodes_and_data(claim: dict[str, Any]) -> tuple[
     real_count = sum(1 for r in provenance_rows if r["Data Status"].startswith("REAL"))
     syn_count = len(provenance_rows) - real_count
     note = (
-        f"{real_count} of {len(provenance_rows)} series use REAL live data (FRED / World Bank); "
+        f"{real_count} of {len(provenance_rows)} series use REAL live data; "
         f"{syn_count} series are explicitly SYNTHETIC / MODELED."
     )
-    return node_specs, ind_df, ts_df, prov_df, note
+    return ind_df, ts_df, prov_df, note
 
 
 # ---------------------------------------------------------------------------
-# Step 5: Dynamic DAG Construction + Acyclicity Verification
+# Step 6: Dynamic DAG Construction + Acyclicity Verification
 # ---------------------------------------------------------------------------
-def build_causal_graph(node_specs: list[dict[str, str]]) -> tuple[list[tuple[str, str, str]], str]:
+def build_causal_graph(node_specs: list[dict[str, Any]]) -> tuple[list[tuple[str, str, str]], str]:
     confounders = [n["id"] for n in node_specs if n["role"] == "Confounder"]
     treatments = [n["id"] for n in node_specs if n["role"] == "Treatment"]
     mediators = [n["id"] for n in node_specs if n["role"] == "Mediator"]
@@ -740,7 +901,7 @@ def build_causal_graph(node_specs: list[dict[str, str]]) -> tuple[list[tuple[str
 
 
 # ---------------------------------------------------------------------------
-# Steps 6 & 7: General Temporal GNN (N Nodes) + Feature & Edge XAI
+# Steps 7 & 8: General Temporal GNN (N Nodes) + Feature & Edge XAI
 # ---------------------------------------------------------------------------
 class TemporalCausalGNN(nn.Module):
     def __init__(
@@ -783,7 +944,7 @@ def _make_lag_windows(df: pd.DataFrame, cols: list[str], seq_len: int = 4) -> tu
 
 def train_gnn_and_explain(
     df: pd.DataFrame,
-    node_specs: list[dict[str, str]],
+    node_specs: list[dict[str, Any]],
     edges: list[tuple[str, str, str]],
     seq_len: int = 4,
     epochs: int = 120,
@@ -890,11 +1051,11 @@ def train_gnn_and_explain(
 
 
 # ---------------------------------------------------------------------------
-# Step 8: Generic Natural-Language Synthesis
+# Step 9: Generic Natural-Language Synthesis
 # ---------------------------------------------------------------------------
 def synthesize_explanation(
     claim: dict[str, Any],
-    node_specs: list[dict[str, str]],
+    node_specs: list[dict[str, Any]],
     attr_df: pd.DataFrame,
     edge_xai_df: pd.DataFrame,
     metrics: dict[str, Any],
@@ -936,7 +1097,7 @@ def synthesize_explanation(
 
 
 # ---------------------------------------------------------------------------
-# End-to-End Orchestrator (Steps 1-8)
+# End-to-End Orchestrator (Steps 1-9)
 # ---------------------------------------------------------------------------
 def run_full_causal_workflow(
     question: str,
@@ -946,24 +1107,33 @@ def run_full_causal_workflow(
         if progress_cb:
             progress_cb(step_num, msg)
 
-    log(1, "Step 1/8 — Parsing claim, treatment, outcome, region, and horizon...")
+    log(1, "Step 1/9 — Parsing claim, treatment, outcome, region, and horizon...")
     claim, llm_used = extract_claim_and_variables(question)
 
-    log(2, "Step 2/8 — Identifying confounders, treatment, mediators, and outcome...")
+    log(2, "Step 2/9 — Identifying confounders, treatment, mediators, and outcome...")
     _ = (claim.get("confounders"), claim.get("mediators"))
 
-    log(3, "Step 3/8 — Mapping roles to indicators and candidate series...")
-    log(4, "Step 4/8 — Fetching real FRED / World Bank data and flagging synthetic series...")
-    node_specs, indicators_df, ts_df, prov_df, data_note = build_nodes_and_data(claim)
+    log(3, "Step 3/9 — Mapping roles to empirical indicators and proxies...")
+    node_specs, base_indicators_df = build_node_schema(claim)
 
-    log(5, "Step 5/8 — Constructing causal DAG and validating acyclicity...")
+    log(4, "Step 4/9 — Discovering relevant databases and candidate series per indicator...")
+    node_specs, discovery_df = discover_databases_for_nodes(
+        node_specs, str(claim.get("region", "WLD"))
+    )
+
+    log(5, "Step 5/9 — Fetching live series and recording data provenance...")
+    indicators_df, ts_df, prov_df, data_note = fetch_and_align_data(claim, node_specs)
+    if indicators_df.empty:
+        indicators_df = base_indicators_df
+
+    log(6, "Step 6/9 — Constructing causal DAG and validating acyclicity...")
     edges, dot_graph = build_causal_graph(node_specs)
 
-    log(6, "Step 6/8 — Training Temporal Causal GNN across graph nodes...")
-    log(7, "Step 7/8 — Computing feature attribution and edge-ablation sensitivity...")
+    log(7, "Step 7/9 — Training Temporal Causal GNN across graph nodes...")
+    log(8, "Step 8/9 — Computing feature attribution and edge-ablation sensitivity...")
     metrics, attr_df, edge_xai_df = train_gnn_and_explain(ts_df, node_specs, edges)
 
-    log(8, "Step 8/8 — Synthesizing verdict, provenance note, and causal caveats...")
+    log(9, "Step 9/9 — Synthesizing verdict, provenance note, and causal caveats...")
     summary, llm_sum = synthesize_explanation(
         claim, node_specs, attr_df, edge_xai_df, metrics, data_note
     )
@@ -971,10 +1141,11 @@ def run_full_causal_workflow(
     return WorkflowResult(
         claim=claim,
         indicators=indicators_df,
+        discovery_df=discovery_df,
         timeseries=ts_df,
         provenance_df=prov_df,
         dot_graph=dot_graph,
-        step_graph_dot=build_pipeline_stepper_dot(active_step=8),
+        step_graph_dot=build_pipeline_stepper_dot(active_step=9),
         graph_edges=edges,
         node_names=[n["id"] for n in node_specs],
         metrics=metrics,
