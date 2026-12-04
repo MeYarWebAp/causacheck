@@ -966,7 +966,7 @@ def discover_catalog_candidates(
 
 
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FuturesTimeoutError, as_completed
 
 _SERIES_FETCH_CACHE: dict[tuple[str, str, str], tuple[float, tuple[str, str, str, pd.Series] | None]] = {}
 
@@ -1076,7 +1076,7 @@ def verify_accessible_catalog_candidates(
     claim: dict[str, Any],
     catalog_candidates: list[dict[str, str]],
     max_checks: int = 10,
-    max_seconds: float = 4.5,
+    max_seconds: float = 6.0,
 ) -> tuple[list[dict[str, str]], pd.DataFrame]:
     """
     Ranks candidates by relevance to the claim, then probes top candidates
@@ -1093,56 +1093,74 @@ def verify_accessible_catalog_candidates(
 
     accessible: list[dict[str, str]] = []
     audit_rows: list[dict[str, Any]] = []
+    completed_indices: set[int] = set()
 
     if selected:
         workers = min(4, len(selected))
-        with ThreadPoolExecutor(max_workers=workers) as pool:
+        pool = ThreadPoolExecutor(max_workers=workers)
+        try:
             future_map = {
                 pool.submit(
                     _cached_fetch_for_binding,
                     str(cand.get("source", "")),
                     str(cand.get("id", "")),
                     region_str,
-                ): cand
-                for cand in selected
+                ): (idx, cand)
+                for idx, cand in enumerate(selected)
             }
-            for fut in as_completed(future_map, timeout=max_seconds):
-                cand = future_map[fut]
-                try:
-                    pack = fut.result(timeout=0.2)
-                except Exception:
-                    pack = None
-                if pack is not None:
-                    src_k, reg_u, src_lbl, s_val = pack
-                    enriched = {
-                        **cand,
-                        "accessible": True,
-                        "cohort_source": src_k,
-                        "cohort_region": reg_u,
-                        "source_label": src_lbl,
-                        "usable_obs": int(len(s_val)),
-                        "_series": s_val,
-                    }
-                    accessible.append(enriched)
-                    audit_rows.append({
-                        "Search Term": cand.get("query", ""),
-                        "Database": cand.get("source", ""),
-                        "Series / Dataset ID": cand.get("id", ""),
-                        "Catalog Indicator": cand.get("name", ""),
-                        "Access Check": "ACCESSIBLE",
-                        "Cohort / Region": f"{src_k} ({reg_u})",
-                        "Usable Obs": int(len(s_val)),
-                    })
-                else:
-                    audit_rows.append({
-                        "Search Term": cand.get("query", ""),
-                        "Database": cand.get("source", ""),
-                        "Series / Dataset ID": cand.get("id", ""),
-                        "Catalog Indicator": cand.get("name", ""),
-                        "Access Check": "UNAVAILABLE / INACCESSIBLE",
-                        "Cohort / Region": "—",
-                        "Usable Obs": 0,
-                    })
+            try:
+                for fut in as_completed(future_map, timeout=max_seconds):
+                    idx, cand = future_map[fut]
+                    completed_indices.add(idx)
+                    try:
+                        pack = fut.result(timeout=0.2)
+                    except Exception:
+                        pack = None
+                    if pack is not None:
+                        src_k, reg_u, src_lbl, s_val = pack
+                        enriched = {
+                            **cand,
+                            "accessible": True,
+                            "cohort_source": src_k,
+                            "cohort_region": reg_u,
+                            "source_label": src_lbl,
+                            "usable_obs": int(len(s_val)),
+                            "_series": s_val,
+                        }
+                        accessible.append(enriched)
+                        audit_rows.append({
+                            "Search Term": cand.get("query", ""),
+                            "Database": cand.get("source", ""),
+                            "Series / Dataset ID": cand.get("id", ""),
+                            "Catalog Indicator": cand.get("name", ""),
+                            "Access Check": "ACCESSIBLE",
+                            "Cohort / Region": f"{src_k} ({reg_u})",
+                            "Usable Obs": int(len(s_val)),
+                        })
+                    else:
+                        audit_rows.append({
+                            "Search Term": cand.get("query", ""),
+                            "Database": cand.get("source", ""),
+                            "Series / Dataset ID": cand.get("id", ""),
+                            "Catalog Indicator": cand.get("name", ""),
+                            "Access Check": "UNAVAILABLE / INACCESSIBLE",
+                            "Cohort / Region": "—",
+                            "Usable Obs": 0,
+                        })
+            except FuturesTimeoutError:
+                for idx, cand in enumerate(selected):
+                    if idx not in completed_indices:
+                        audit_rows.append({
+                            "Search Term": cand.get("query", ""),
+                            "Database": cand.get("source", ""),
+                            "Series / Dataset ID": cand.get("id", ""),
+                            "Catalog Indicator": cand.get("name", ""),
+                            "Access Check": "TIMEOUT (Skipped slow source)",
+                            "Cohort / Region": "—",
+                            "Usable Obs": 0,
+                        })
+        finally:
+            pool.shutdown(wait=False, cancel_futures=True)
 
     for cand in skipped:
         audit_rows.append({
@@ -2499,7 +2517,7 @@ def discover_and_announce_data(
 
     log(3, "Step 3/4 — Stage 2 indicator-targeted database search...")
     all_candidates, stage2_df = search_for_indicators(node_specs, claim, stage1_candidates)
-    accessible_all, _ = verify_accessible_catalog_candidates(claim, all_candidates, max_checks=16)
+    accessible_all, _ = verify_accessible_catalog_candidates(claim, all_candidates, max_checks=16, max_seconds=8.0)
 
     log(4, "Step 4/4 — Aligning cohort data & preparing user announcement...")
     indicators_df, ts_df, prov_df, data_note, scope_summary = fetch_and_align_data(
