@@ -81,36 +81,47 @@ class WorkflowResult:
 # ---------------------------------------------------------------------------
 # Gemini Client & Text Helpers
 # ---------------------------------------------------------------------------
-def _get_gemini_api_key() -> str | None:
-    key = os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY")
-    if key and key.strip():
-        return key.strip()
+def _get_secret_or_env(name: str) -> str | None:
     try:
         import streamlit as st
 
-        for secret_key in ("GEMINI_API_KEY", "GOOGLE_API_KEY"):
-            if secret_key in st.secrets and str(st.secrets[secret_key]).strip():
-                return str(st.secrets[secret_key]).strip()
+        if name in st.secrets and str(st.secrets[name]).strip():
+            return str(st.secrets[name]).strip()
     except Exception:
         pass
-    return None
+    env_val = os.getenv(name, "").strip()
+    return env_val or None
+
+
+def _get_gemini_api_key() -> str | None:
+    return _get_secret_or_env("GEMINI_API_KEY") or _get_secret_or_env("GOOGLE_API_KEY")
+
+
+def _get_gemini_model(default: str = "gemini-4-hydrogen") -> str:
+    return _get_secret_or_env("GEMINI_MODEL") or default
 
 
 def _call_gemini_json(
-    prompt: str, model: str = "gemini-2.5-flash"
+    prompt: str,
+    model: str | None = None,
+    max_output_tokens: int = 4096,
 ) -> tuple[dict[str, Any] | None, bool]:
     api_key = _get_gemini_api_key()
     if not api_key:
         return None, False
+    resolved_model = (model or "").strip() or _get_gemini_model()
     try:
         from google import genai
         from google.genai import types
 
         client = genai.Client(api_key=api_key)
         response = client.models.generate_content(
-            model=model,
+            model=resolved_model,
             contents=prompt,
-            config=types.GenerateContentConfig(response_mime_type="application/json"),
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                max_output_tokens=max_output_tokens,
+            ),
         )
         raw = (getattr(response, "text", None) or "").strip()
         if not raw:
@@ -126,15 +137,25 @@ def _call_gemini_json(
         return None, False
 
 
-def _call_gemini_text(prompt: str, model: str = "gemini-2.5-flash") -> tuple[str | None, bool]:
+def _call_gemini_text(
+    prompt: str,
+    model: str | None = None,
+    max_output_tokens: int = 2048,
+) -> tuple[str | None, bool]:
     api_key = _get_gemini_api_key()
     if not api_key:
         return None, False
+    resolved_model = (model or "").strip() or _get_gemini_model()
     try:
         from google import genai
+        from google.genai import types
 
         client = genai.Client(api_key=api_key)
-        response = client.models.generate_content(model=model, contents=prompt)
+        response = client.models.generate_content(
+            model=resolved_model,
+            contents=prompt,
+            config=types.GenerateContentConfig(max_output_tokens=max_output_tokens),
+        )
         txt = (getattr(response, "text", None) or "").strip()
         return (txt or None), bool(txt)
     except Exception:
@@ -186,7 +207,6 @@ def _clean_noun_phrase(raw_val: Any, fallback_phrase: str) -> str:
 
 def _heuristic_claim_from_question(question: str) -> dict[str, Any]:
     q_clean = re.sub(r"\s+", " ", question.strip())
-    # Try matching "<cause> lead(s) to <effect>" or "<cause> cause(s) <effect>"
     match = re.search(
         r"(?:does|do|can|will|would)?\s*(.+?)\s+(?:lead to|leads to|cause|causes|affect|affects|drive|drives|increase|increases|reduce|reduces)\s+(.+?)[\?\.]*$",
         q_clean,
@@ -521,23 +541,21 @@ Respond strictly as JSON:
                 str(t).strip() for t in llm_data["extra_search_terms"] if str(t).strip()
             ][:6]
 
-    # Always include the confirmed influencing and depending variables
-    inf_id = add_domain_node(inf_var, "Treatment", "Confirmed influencing variable", "Influencing")
-    dep_id = add_domain_node(dep_var, "Outcome", "Confirmed depending variable", "Depending")
+    add_domain_node(inf_var, "Treatment", "Confirmed influencing variable", "Influencing")
+    add_domain_node(dep_var, "Outcome", "Confirmed depending variable", "Depending")
 
-    # Domain-tailored fallback if LLM returned no usable extra variables
     if not any(v["role"] == "Confounder" for v in domain_vars):
         add_domain_node(
-            f"Urbanization & Cost of Living ({region})",
+            "Housing Costs & Economic Conditions",
             "Confounder",
-            f"Contextual factor influencing {inf_var} and {dep_var}",
+            f"Upstream factor influencing {inf_var} or {dep_var}",
             "Confounder_1",
         )
     if not any(v["role"] == "Mediator" for v in domain_vars):
         add_domain_node(
-            f"Labor Force Participation & Earners ({inf_var})",
+            "Female Labor Force Participation & Childcare",
             "Mediator",
-            f"Domain pathway connecting {inf_var} to {dep_var}",
+            f"Domain pathway linking {inf_var} and {dep_var}",
             "Mediator_1",
         )
 
@@ -621,7 +639,6 @@ def discover_proxies_and_available_dag(
     domain_report: DomainExpansionReport,
     progress_cb: Callable[[int, str], None] | None = None,
 ) -> ProxyAvailabilityReport:
-    # Replace with your real catalog search, proxy matching, and data alignment logic
     for spec in domain_report.domain_variables:
         spec.setdefault("is_real", False)
     empty_df = pd.DataFrame()
