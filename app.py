@@ -6,14 +6,14 @@ from pipeline import STEP_DEFINITIONS, build_pipeline_stepper_dot, run_full_caus
 
 
 st.set_page_config(
-    page_title="causacheck — Scope-Bounded Causal & Temporal GNN Engine",
+    page_title="causacheck — Cohort-Consistent Causal & Temporal GNN Engine",
     layout="wide",
 )
 
 st.title("causacheck")
 st.caption(
     "Variable-agnostic 9-step causal workflow: claim parsing, catalog discovery, grounded variable selection, "
-    "region-aware retrieval & provenance, alignment diagnostics, Temporal GNN, XAI & scope-bounded synthesis."
+    "single-cohort retrieval & provenance, alignment diagnostics, Temporal GNN, XAI & scope-bounded synthesis."
 )
 
 question = st.text_input(
@@ -73,14 +73,18 @@ if run_clicked:
 
     st.info(result.data_source_note)
 
+    cohort_str = result.scope_summary.get("cohort", "None")
     avail_reg_str = ", ".join(result.scope_summary.get("available_regions", []))
     avail_attr_str = ", ".join(result.scope_summary.get("available_attributes", [])) or "None"
     synth_attr_str = ", ".join(result.scope_summary.get("synthetic_attributes", [])) or "None"
+    excl_str = ", ".join(result.scope_summary.get("excluded_cross_cohort", [])) or "None"
     st.caption(
-        f"Empirical Scope — Requested Region: {result.scope_summary.get('requested_region')} | "
-        f"Available Data Regions: {avail_reg_str} | "
+        f"Cohort & Scope — Locked Cohort: {cohort_str} | "
+        f"Requested Region: {result.scope_summary.get('requested_region')} | "
+        f"Available Regions: {avail_reg_str} | "
         f"Observed Attributes: {avail_attr_str} | "
-        f"Synthetic Attributes: {synth_attr_str}"
+        f"Synthetic Attributes: {synth_attr_str} | "
+        f"Excluded Cross-Cohort: {excl_str}"
     )
 
     tab1, tab2, tab3, tab4 = st.tabs([
@@ -110,7 +114,7 @@ if run_clicked:
         st.dataframe(result.sensitivity_df, use_container_width=True)
 
     with tab3:
-        st.subheader("Parsed Claim & Empirical Scope")
+        st.subheader("Parsed Claim & Cohort Scope")
         st.json({"claim": result.claim, "scope": result.scope_summary})
 
         st.subheader("Step 2 — Discovered Catalog Candidates")
@@ -120,7 +124,7 @@ if run_clicked:
         st.dataframe(result.indicators, use_container_width=True)
 
     with tab4:
-        st.subheader("Step 4 — Series Provenance & Effective Regions")
+        st.subheader("Step 4 — Series Provenance & Cohort Lock")
         st.dataframe(result.provenance_df, use_container_width=True)
 
         st.subheader("Step 5 — Alignment & Statistical Diagnostics")
