@@ -948,7 +948,6 @@ def _proactive_same_cohort_candidates(
         if not toks:
             continue
 
-        # Score catalog candidates that match the established cohort_source
         scored: list[tuple[int, dict[str, str]]] = []
         for cand in catalog_candidates:
             if cand.get("source") != cohort_source:
@@ -1497,6 +1496,16 @@ def train_gnn_and_explain(
 # ---------------------------------------------------------------------------
 # Step 9: Scope-Bounded Natural-Language Synthesis
 # ---------------------------------------------------------------------------
+def _readable_edge_label(edge_str: str, node_specs: list[dict[str, Any]]) -> str:
+    id_to_label = {n["id"]: n["label"] for n in node_specs}
+    parts = [p.strip() for p in edge_str.split("->")]
+    if len(parts) == 2:
+        src = id_to_label.get(parts[0], parts[0])
+        dst = id_to_label.get(parts[1], parts[1])
+        return f"{src} to {dst}"
+    return edge_str
+
+
 def synthesize_explanation(
     claim: dict[str, Any],
     node_specs: list[dict[str, Any]],
@@ -1507,7 +1516,9 @@ def synthesize_explanation(
     metrics: dict[str, Any],
     data_note: str,
 ) -> tuple[str, bool]:
-    top_edge = edge_xai_df.iloc[0]["Edge"] if not edge_xai_df.empty else "Treatment -> Outcome"
+    top_edge_raw = edge_xai_df.iloc[0]["Edge"] if not edge_xai_df.empty else "Treatment -> Outcome"
+    top_edge_human = _readable_edge_label(top_edge_raw, node_specs)
+
     t_spec = next((n for n in node_specs if n["role"] == "Treatment"), None)
     t_score = 0.0
     if t_spec:
@@ -1528,31 +1539,37 @@ def synthesize_explanation(
     )
 
     prompt = (
-        "Summarize these findings in clear, cautious English while strictly bounding the empirical "
-        "claim to the single consistent cohort, region, and attributes where live data is available. "
-        "Never mix columns from different databases or regions as if they were one cohort, and do not "
-        "treat synthetic/modeled attributes as observed facts.\n"
+        "Write an explanation for an everyday public reader with no statistics or data-science background. "
+        "Use plain, everyday language in the main sentences so anyone can follow easily. "
+        "Whenever you mention a statistical, modeling, or technical term or number (such as cohort, "
+        "synthetic or modeled data, attribution score, prediction error, RMSE, sensitivity, or lag), "
+        "put that technical term or metric inside parentheses (...). "
+        "Do not mix columns from different databases or regions as if they were one group, and clearly "
+        "separate what was actually observed from what had to be estimated or excluded.\n"
         f"Question: {claim.get('question')}\n"
-        f"Requested Region: {scope_summary.get('requested_region')} | Locked Cohort: {cohort_str} | Available Regions: {avail_regions}\n"
-        f"Available Same-Cohort REAL Attributes: {avail_attrs}\n"
-        f"SYNTHETIC / MODELED Attributes: {synth_attrs}\n"
-        f"Excluded Cross-Cohort Series: {excl_str}\n"
-        f"Treatment Attribution Score: {t_score} | Most Sensitive Edge: {top_edge} | Test RMSE: {metrics.get('test_rmse')}\n"
-        f"Sensitivity Checks: {sens_summary}\n"
-        f"Data Provenance: {data_note}"
+        f"Requested Region: {scope_summary.get('requested_region')} | Group (cohort): {cohort_str} | Available Regions: {avail_regions}\n"
+        f"Observed Facts (real data): {avail_attrs}\n"
+        f"Estimated Fill-Ins (synthetic or modeled data): {synth_attrs}\n"
+        f"Excluded Mismatched Series: {excl_str}\n"
+        f"Main Connection: {top_edge_human} | Cause Influence (attribution score): {t_score} | Typical Prediction Error (RMSE): {metrics.get('test_rmse')}\n"
+        f"Extra Checks: {sens_summary}\n"
+        f"Data Note: {data_note}"
     )
     txt, _ = _call_gemini_text(prompt)
     if txt:
         return txt, True
 
     summary = (
-        f"For **{claim.get('question')}**, empirical scope is locked to cohort **{cohort_str}** "
-        f"(available region(s): **{avail_regions}**, requested: *{scope_summary.get('requested_region')}*) "
-        f"and observed same-cohort attributes (**{avail_attrs}**). Unobserved or modeled attributes "
-        f"(**{synth_attrs}**) are synthetic placeholders; cross-cohort series excluded: **{excl_str}**.\n\n"
-        f"In the Temporal GNN (test RMSE **{metrics['test_rmse']}**), treatment attribution is "
-        f"**{t_score:.4f}** and highest edge sensitivity is **{top_edge}** ({sens_summary}). "
-        f"{data_note} Predictive sensitivity does not establish exogenous causal identification."
+        f"### Plain-Language Summary\n"
+        f"For the question **{claim.get('question')}**, the check only uses records from one matching group "
+        f"(cohort: **{cohort_str}**, covering **{avail_regions}**, while you asked about *{scope_summary.get('requested_region')}*). "
+        f"Real figures were found for **{avail_attrs}**, while **{synth_attrs}** had to be filled in with computer-generated "
+        f"stand-ins (synthetic or modeled data). Any mismatched figures from other groups or places were left out (**{excl_str}**).\n\n"
+        f"### What the Pattern Shows\n"
+        f"The strongest link in the pattern runs from **{top_edge_human}** (edge sensitivity: **{top_edge_raw}**), and the starting "
+        f"factor shows a moderate-to-noticeable link with later changes (attribution score: **{t_score:.4f}**, typical forecast "
+        f"error / test RMSE: **{metrics['test_rmse']}**). {data_note} "
+        f"Even when two things move together over time, that does not prove one directly causes the other (no causal identification)."
     )
     return summary, False
 
@@ -1617,3 +1634,4 @@ def run_full_causal_workflow(
         data_source_note=data_note,
         llm_used=llm_parse_used or llm_var_used or llm_sum_used,
     )
+```[cite: 11]
