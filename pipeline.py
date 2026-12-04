@@ -1,10 +1,10 @@
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import os
 import re
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from io import StringIO
 from typing import Any, Callable
@@ -544,7 +544,6 @@ _DESTATIS_CATALOG: list[tuple[str, str, set[str]]] = [
     ("81000-0001", "Gross domestic product and national accounts — Destatis (Germany)", {"gdp", "economy", "economic", "growth", "income", "germany"}),
 ]
 
-
 _OECD_CATALOG: list[tuple[str, str, set[str]]] = [
     ("OECD.SDD.STS,DSD_STES@DF_CLI,1.0", "Composite leading indicator & business cycle (OECD)", {"economy", "economic", "growth", "gdp", "cycle", "oecd"}),
     ("OECD.ELS.SAE,DSD_LFS@DF_IALFS_UNE_M,1.0", "Monthly unemployment rate (OECD)", {"unemployment", "employment", "labor", "labour", "jobs", "oecd"}),
@@ -805,24 +804,6 @@ def _fetch_open_meteo_climate(variable: str, region: str, start_date: str = "200
         return None
 
 
-def _wants_extra_sources(query: str, region: str) -> tuple[bool, bool, bool, bool]:
-    """
-    Returns (enable_de, enable_uk, enable_intl_orgs, enable_climate).
-    """
-    reg = (region or "").strip().upper()
-    toks = set(_extract_keywords(query))
-    enable_de = reg in {"DE", "DEU", "GERMANY", "DEUTSCHLAND"} or bool(toks & {"germany", "deutschland", "destatis"})
-    enable_uk = reg in {"UK", "GBR", "UNITED KINGDOM", "BRITAIN"} or bool(toks & {"uk", "britain", "ons"})
-    enable_intl = bool(
-        toks & {
-            "oecd", "imf", "who", "ilo", "health", "life", "mortality", "fertility",
-            "inflation", "debt", "fiscal", "productivity", "wages", "trade", "unemployment", "gdp",
-        }
-    )
-    enable_climate = bool(toks & {"climate", "temperature", "weather", "heat", "warming", "rainfall", "precipitation", "drought"})
-    return enable_de, enable_uk, enable_intl, enable_climate
-
-
 def _search_destatis_catalog(query: str, limit: int = 2) -> list[dict[str, str]]:
     tokens = set(_extract_keywords(query))
     if not tokens:
@@ -840,10 +821,6 @@ def _search_destatis_catalog(query: str, limit: int = 2) -> list[dict[str, str]]
 
 
 def _fetch_destatis_series(table_code: str, start_date: str = "2000-01-01") -> tuple[str, pd.Series] | None:
-    """
-    Queries Destatis Genesis public CSV table endpoint when reachable; returns None
-    gracefully if blocked, unauthenticated, or unavailable so fallback/other cohorts proceed.
-    """
     clean_code = re.sub(r"[^0-9\-]", "", str(table_code).strip())
     if not clean_code:
         return None
@@ -912,7 +889,6 @@ def discover_catalog_candidates(
     seen_keys: set[tuple[str, str]] = set()
     rows: list[dict[str, str]] = []
 
-    region_for_search = str(claim.get("region", "WLD")).strip()
     relevant_sources = _select_relevant_sources(claim)
     for q in clean_queries:
         if time.monotonic() > deadline:
@@ -980,10 +956,6 @@ _SOURCE_DOMAIN_KEYWORDS: dict[str, set[str]] = {
 
 
 def _score_candidate_relevance(cand: dict[str, str], claim: dict[str, Any]) -> int:
-    """
-    Scores how relevant a catalog candidate is to the claim's treatment, outcome,
-    search terms, and region so low-value or off-domain probes are skipped first.
-    """
     claim_text = " ".join([
         str(claim.get("question", "")),
         str(claim.get("treatment", "")),
@@ -1014,10 +986,6 @@ def _score_candidate_relevance(cand: dict[str, str], claim: dict[str, Any]) -> i
 
 
 def _select_relevant_sources(claim: dict[str, Any]) -> set[str]:
-    """
-    Selects only the data sources that are genuinely relevant to the claim's
-    domain tokens and region, keeping default probes lean and targeted.
-    """
     text = " ".join([
         str(claim.get("question", "")),
         str(claim.get("treatment", "")),
@@ -1073,10 +1041,6 @@ def verify_accessible_catalog_candidates(
     max_checks: int = 10,
     max_seconds: float = 4.5,
 ) -> tuple[list[dict[str, str]], pd.DataFrame]:
-    """
-    Ranks candidates by relevance to the claim, then probes top candidates
-    concurrently using cached series fetches and a strict time budget.
-    """
     region_str = str(claim.get("region", "WLD")).strip()
     ranked = sorted(
         catalog_candidates,
@@ -1509,9 +1473,6 @@ def _fetch_for_binding(
     series_id: str,
     region: str,
 ) -> tuple[str, str, str, pd.Series] | None:
-    """
-    Returns: (source_key, region_used, source_label, series)
-    """
     src = (source or "").strip().lower()
     if "fred" in src:
         s = _fetch_fred_series(series_id)
@@ -1581,11 +1542,6 @@ def _proactive_same_cohort_candidates(
     cohort_region: str,
     catalog_candidates: list[dict[str, str]],
 ) -> dict[str, tuple[str, str, str, pd.Series]]:
-    """
-    When default bindings miss indicators, proactively probes additional series
-    ONLY within the same (cohort_source, cohort_region) so columns are never
-    stitched across incompatible databases or mismatched regions.
-    """
     recovered: dict[str, tuple[str, str, str, pd.Series]] = {}
     if not cohort_source or cohort_source == "None":
         return recovered
@@ -1617,15 +1573,122 @@ def _proactive_same_cohort_candidates(
     return recovered
 
 
+def _build_region_fallback_order(region: str) -> list[str]:
+    """
+    Builds a deterministic region/cohort priority ladder, e.g.:
+    specific region/country -> EU -> US -> China -> World/Global.
+    """
+    reg = (region or "WLD").strip().upper()
+    ladder: list[str] = []
+
+    def _add(code: str) -> None:
+        c = code.strip().upper()
+        if c and c not in ladder:
+            ladder.append(c)
+
+    if reg in {"DE", "DEU", "GERMANY", "DEUTSCHLAND"}:
+        _add("DEU")
+        _add("EU27_2020")
+        _add("USA")
+        _add("CHN")
+        _add("WLD")
+    elif reg in {"EU", "EU27", "EU27_2020", "EURO", "EURO AREA", "EUROPEAN UNION"}:
+        _add("EU27_2020")
+        _add("DEU")
+        _add("USA")
+        _add("CHN")
+        _add("WLD")
+    elif reg in {"US", "USA", "UNITED STATES"}:
+        _add("USA")
+        _add("EU27_2020")
+        _add("CHN")
+        _add("WLD")
+    elif reg in {"CN", "CHN", "CHINA"}:
+        _add("CHN")
+        _add("USA")
+        _add("EU27_2020")
+        _add("WLD")
+    elif reg in {"UK", "GBR", "UNITED KINGDOM", "BRITAIN"}:
+        _add("GBR")
+        _add("EU27_2020")
+        _add("USA")
+        _add("CHN")
+        _add("WLD")
+    else:
+        _add(reg if reg not in {"WLD", "WORLD", "GLOBAL", "UNSPECIFIED"} else "")
+        _add("EU27_2020")
+        _add("USA")
+        _add("CHN")
+        _add("WLD")
+
+    return ladder
+
+
+def _sources_for_region_tier(tier_code: str, toks: set[str]) -> list[str]:
+    t = tier_code.upper()
+    if t in {"DEU", "GERMANY"}:
+        srcs = ["Destatis", "Eurostat", "World Bank", "OWID", "OECD", "IMF"]
+    elif t in {"EU27_2020", "EU"}:
+        srcs = ["Eurostat", "World Bank", "OWID", "OECD", "IMF"]
+    elif t in {"USA", "US"}:
+        srcs = ["FRED", "World Bank", "OWID", "OECD", "IMF"]
+    elif t in {"CHN", "CN"}:
+        srcs = ["World Bank", "OWID", "IMF", "OECD", "UN/WHO/ILO"]
+    elif t in {"GBR", "UK"}:
+        srcs = ["ONS", "World Bank", "OWID", "OECD", "IMF"]
+    else:
+        srcs = ["World Bank", "OWID", "IMF", "UN/WHO/ILO", "OECD", "FRED", "Eurostat"]
+
+    if toks & {"climate", "temperature", "weather", "heat", "warming", "rainfall", "precipitation", "drought"}:
+        srcs.append("Open-Meteo")
+    return srcs
+
+
+def _region_variants_for_tier(tier_code: str) -> list[str]:
+    t = tier_code.upper()
+    if t == "DEU":
+        return ["DEU", "DE", "Germany"]
+    if t == "EU27_2020":
+        return ["EU27_2020", "EU27", "EU"]
+    if t == "USA":
+        return ["USA", "US", "United States"]
+    if t == "CHN":
+        return ["CHN", "CN", "China"]
+    if t == "GBR":
+        return ["GBR", "UK", "United Kingdom"]
+    return [t or "WLD", "WLD", "World"]
+
+
+def _fetch_along_region_ladder(
+    source: str,
+    series_id: str,
+    requested_region: str,
+    toks: set[str] | None = None,
+) -> tuple[str, str, str, pd.Series] | None:
+    """
+    Tries fetching a series following the region priority ladder
+    (specific country/region -> EU -> US -> China -> World), while keeping
+    each attempted series/region pair cached.
+    """
+    ladder = _build_region_fallback_order(requested_region)
+    for tier in ladder:
+        for reg_variant in _region_variants_for_tier(tier):
+            pack = _cached_fetch_for_binding(source, series_id, reg_variant)
+            if pack is not None:
+                src_k, reg_u, src_lbl, s_val = pack
+                if tier == ladder[0]:
+                    lbl = src_lbl
+                else:
+                    lbl = f"{src_lbl} [Fallback tier: {tier}]"
+                return src_k, reg_u, lbl, s_val
+    return None
+
+
 def _enforce_single_cohort(
     node_specs: list[dict[str, Any]],
     fetched_map: dict[str, tuple[str, str, str, pd.Series]],
     preferred_region: str,
 ) -> tuple[dict[str, pd.Series], str, str, list[str]]:
-    """
-    Selects a single dominant (source_key, region_used) empirical cohort so columns
-    aren't blended across different databases or mismatched regions/entities.
-    """
     if not fetched_map:
         return {}, "None", "None", []
 
@@ -1633,14 +1696,18 @@ def _enforce_single_cohort(
     for src_k, reg_u, _, _ in fetched_map.values():
         counts[(src_k, reg_u)] = counts.get((src_k, reg_u), 0) + 1
 
-    pref_low = (preferred_region or "").strip().lower()
-    best_cohort = max(
-        counts.keys(),
-        key=lambda k: (
-            1 if (pref_low and (pref_low in k[1].lower() or k[1].lower() in pref_low)) else 0,
-            counts[k],
-        ),
-    )
+    ladder = _build_region_fallback_order(preferred_region)
+    ladder_rank = {code.lower(): idx for idx, code in enumerate(ladder)}
+
+    def _cohort_priority(k: tuple[str, str]) -> tuple[int, int]:
+        src_k, reg_u = k[0].lower(), k[1].lower()
+        best_pos = len(ladder) + 1
+        for code, pos in ladder_rank.items():
+            if code and (code in reg_u or reg_u in code):
+                best_pos = min(best_pos, pos)
+        return (counts[k], -best_pos)
+
+    best_cohort = max(counts.keys(), key=_cohort_priority)
     dom_src, dom_reg = best_cohort
     cohort_label = f"{dom_src} ({dom_reg})"
 
@@ -1691,22 +1758,26 @@ def fetch_and_align_data(
         binding = spec.get("binding")
         pack: tuple[str, str, str, pd.Series] | None = None
 
+        toks = set(_extract_keywords(lbl))
         if isinstance(binding, dict) and binding.get("source") and binding.get("id"):
             b_key = (str(binding["source"]), str(binding["id"]))
-            pack = pre_probed.get(b_key) or _cached_fetch_for_binding(str(binding["source"]), str(binding["id"]), region_str)
+            pack = pre_probed.get(b_key) or _fetch_along_region_ladder(
+                str(binding["source"]), str(binding["id"]), region_str, toks=toks
+            )
 
         if pack is None:
-            toks = set(_extract_keywords(lbl))
             ranked_cands = sorted(
                 catalog_candidates,
                 key=lambda c: _score_candidate_relevance(c, claim),
                 reverse=True,
             )
-            for cand in ranked_cands[:6]:
+            for cand in ranked_cands[:8]:
                 hay = f"{cand.get('name', '')} {cand.get('query', '')}".lower()
-                if any(t in hay for t in toks):
+                if not toks or any(t in hay for t in toks):
                     c_key = (str(cand.get("source", "")), str(cand.get("id", "")))
-                    pack = pre_probed.get(c_key) or _cached_fetch_for_binding(cand["source"], cand["id"], region_str)
+                    pack = pre_probed.get(c_key) or _fetch_along_region_ladder(
+                        cand["source"], cand["id"], region_str, toks=toks
+                    )
                     if pack is not None:
                         break
 
