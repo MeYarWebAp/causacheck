@@ -1,125 +1,111 @@
+from __future__ import annotations
+
 import streamlit as st
 
-from pipeline import (
-    STEP_DEFINITIONS,
-    build_pipeline_stepper_dot,
-    run_full_causal_workflow,
-)
+from pipeline import STEP_DEFINITIONS, build_pipeline_stepper_dot, run_full_causal_workflow
+
 
 st.set_page_config(
-    page_title="causacheck — Quantitative Causal Fact-Checker",
-    page_icon="📉",
+    page_title="causacheck — Question-Agnostic Causal & Temporal GNN Engine",
     layout="wide",
 )
 
-st.title("causacheck — Quantitative Causal Fact-Checker")
+st.title("causacheck")
 st.caption(
-    "8-Step Pipeline: Claim & Variables -> Proxies & Provenance -> Causal DAG -> Temporal GNN & XAI -> Synthesis"
+    "9-step causal discovery, database routing, provenance-aware series alignment, "
+    "Temporal GNN modeling, and XAI attribution."
 )
 
-question = st.text_area(
-    "Claim / Research Question:",
-    value="",
-    placeholder="Enter any causal claim or research question...",
-    height=75,
+question = st.text_input(
+    "Enter a causal claim or research question",
+    placeholder="e.g., Does late marriage lead to increasing divorce rates?",
 )
-run_clicked = st.button("Run Full 8-Step Workflow", type="primary")
 
-if "workflow_result" not in st.session_state:
-    st.session_state.workflow_result = None
+run_clicked = st.button("Run Causal Workflow", type="primary")
 
 stepper_placeholder = st.empty()
-stepper_placeholder.graphviz_chart(build_pipeline_stepper_dot(active_step=1))
+stepper_placeholder.graphviz_chart(build_pipeline_stepper_dot(active_step=0))
 
-if run_clicked and question.strip():
-    progress_bar = st.progress(0, text="Initializing workflow...")
-    step_cards = st.container()
-    with step_cards:
-        cols = st.columns(4)
-        card_slots = [cols[i % 4].empty() for i in range(len(STEP_DEFINITIONS))]
-        for idx, (s_num, s_title, _) in enumerate(STEP_DEFINITIONS):
-            card_slots[idx].info(f"**{s_num}. {s_title}**\nQueued")
+if run_clicked:
+    if not question.strip():
+        st.warning("Please enter a causal claim or research question first.")
+        st.stop()
 
-    def on_step(step_num: int, message: str) -> None:
-        progress_bar.progress(
-            int((step_num / len(STEP_DEFINITIONS)) * 100),
-            text=message,
-        )
-        stepper_placeholder.graphviz_chart(
-            build_pipeline_stepper_dot(active_step=step_num)
-        )
-        for idx, (s_num, s_title, _) in enumerate(STEP_DEFINITIONS):
+    progress_bar = st.progress(0.0)
+    status_box = st.status("Running 9-step causal workflow...", expanded=True)
+    step_slots = {step_num: st.empty() for step_num, _, _ in STEP_DEFINITIONS}
+
+    for step_num, title, desc in STEP_DEFINITIONS:
+        step_slots[step_num].info(f"**Step {step_num}: {title}** — {desc} *(Pending)*")
+
+    def on_progress(step_num: int, msg: str) -> None:
+        progress_bar.progress(min(max(step_num / len(STEP_DEFINITIONS), 0.0), 1.0))
+        status_box.write(msg)
+        stepper_placeholder.graphviz_chart(build_pipeline_stepper_dot(active_step=step_num))
+        for s_num, s_title, s_desc in STEP_DEFINITIONS:
             if s_num < step_num:
-                card_slots[idx].success(f"**{s_num}. {s_title}**\nDone")
+                step_slots[s_num].success(f"**Step {s_num}: {s_title}** — {s_desc} *(Done)*")
             elif s_num == step_num:
-                card_slots[idx].warning(f"**{s_num}. {s_title}**\nRunning...")
-            else:
-                card_slots[idx].info(f"**{s_num}. {s_title}**\nQueued")
+                step_slots[s_num].info(f"**Step {s_num}: {s_title}** — {msg}")
 
-    with st.status(
-        "Executing causal verification pipeline (Steps 1-8)...", expanded=True
-    ) as status:
-        res = run_full_causal_workflow(question.strip(), progress_cb=on_step)
-        for idx, (s_num, s_title, _) in enumerate(STEP_DEFINITIONS):
-            card_slots[idx].success(f"**{s_num}. {s_title}**\nCompleted")
-        progress_bar.progress(100, text="All 8 workflow steps completed.")
-        status.update(label="Workflow completed!", state="complete", expanded=False)
+    try:
+        result = run_full_causal_workflow(question.strip(), progress_cb=on_progress)
+    except Exception as exc:
+        status_box.update(label="Workflow failed", state="error")
+        st.error(f"Pipeline error: {exc}")
+        st.stop()
 
-    st.session_state.workflow_result = res
-elif run_clicked and not question.strip():
-    st.warning("Please enter a causal claim or research question before running the workflow.")
+    progress_bar.progress(1.0)
+    status_box.update(label="Completed all 9 steps", state="complete", expanded=False)
+    for s_num, s_title, s_desc in STEP_DEFINITIONS:
+        step_slots[s_num].success(f"**Step {s_num}: {s_title}** — {s_desc} *(Complete)*")
 
-res = st.session_state.workflow_result
+    st.divider()
 
-if res is not None:
-    stepper_placeholder.graphviz_chart(res.step_graph_dot)
-    st.info(f"**Data Provenance:** {res.data_source_note}")
-
-    tab1, tab2, tab3 = st.tabs(
-        [
-            "Verdict & Caveats (Step 8)",
-            "Causal DAG & XAI (Steps 5-7)",
-            "Data & Provenance (Steps 1-4)",
-        ]
+    col1, col2, col3, col4 = st.columns(4)
+    col1.metric("Test RMSE", result.metrics.get("test_rmse"))
+    col2.metric("Test MAE", result.metrics.get("test_mae"))
+    col3.metric(
+        "Train / Test Windows",
+        f"{result.metrics.get('train_samples')} / {result.metrics.get('test_samples')}",
     )
+    col4.metric("LLM Active", "Yes" if result.llm_used else "Fallback")
+
+    st.info(result.data_source_note)
+
+    tab1, tab2, tab3 = st.tabs([
+        "Verdict & Caveats",
+        "Causal DAG & XAI",
+        "Database Discovery & Provenance",
+    ])
 
     with tab1:
-        st.subheader("Natural-Language Verdict & Causal Scope")
-        st.markdown(res.summary)
-
-        c1, c2, c3, c4 = st.columns(4)
-        c1.metric("Test RMSE (Outcome)", res.metrics["test_rmse"])
-        c2.metric("Test MAE (Outcome)", res.metrics["test_mae"])
-        c3.metric(
-            "Train / Test Windows",
-            f"{res.metrics['train_samples']} / {res.metrics['test_samples']}",
-        )
-        c4.metric("LLM Active", "Yes" if res.llm_used else "Fallback")
+        st.subheader("Synthesis & Causal Caveats")
+        st.markdown(result.summary)
+        st.caption(f"Attribution method: {result.metrics.get('attribution_method')}")
 
     with tab2:
-        col_left, col_right = st.columns([1.15, 1.0])
-        with col_left:
-            st.subheader("Causal Graph / DAG (Step 5)")
-            st.graphviz_chart(res.dot_graph)
-        with col_right:
-            st.subheader("Feature Attribution (Step 7)")
-            st.bar_chart(res.shap_df["Attribution Score"])
+        st.subheader("Causal DAG")
+        st.graphviz_chart(result.dot_graph)
 
-        st.subheader("Edge Ablation Sensitivity (Step 7)")
-        st.dataframe(res.edge_xai_df, use_container_width=True, hide_index=True)
+        st.subheader("Node / Lag Feature Attribution")
+        st.bar_chart(result.shap_df["Attribution Score"])
+        st.dataframe(result.shap_df, use_container_width=True)
+
+        st.subheader("Edge-Ablation Sensitivity")
+        st.dataframe(result.edge_xai_df, use_container_width=True)
 
     with tab3:
-        st.subheader("Parsed Claim & Variables (Steps 1-2)")
-        st.json(res.claim)
+        st.subheader("Parsed Claim & Variables")
+        st.json(result.claim)
 
-        st.subheader("Real vs. Synthetic Series Provenance (Step 4)")
-        st.dataframe(res.provenance_df, use_container_width=True, hide_index=True)
+        st.subheader("Step 4 — Database Discovery & Routing")
+        st.dataframe(result.discovery_df, use_container_width=True)
 
-        st.subheader("Proxies & Indicators (Steps 3-4)")
-        st.dataframe(res.indicators, use_container_width=True, hide_index=True)
+        st.subheader("Step 5 — Series Provenance & Indicators")
+        st.dataframe(result.provenance_df, use_container_width=True)
+        st.dataframe(result.indicators, use_container_width=True)
 
-        st.subheader("Harmonized Time Series — Last 12 Months (Step 4)")
-        st.dataframe(res.timeseries.tail(12), use_container_width=True)
-        st.line_chart(res.timeseries.tail(36))
-else:
-    st.write("Enter a question above and click **Run Full 8-Step Workflow** to execute Steps 1 through 8.")
+        st.subheader("Aligned Time Series")
+        st.line_chart(result.timeseries)
+        st.dataframe(result.timeseries.tail(24), use_container_width=True)
