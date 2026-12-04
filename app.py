@@ -23,246 +23,160 @@ def _load_pipeline_module():
 
 
 _pipe = _load_pipeline_module()
-STEP_DEFINITIONS = _pipe.STEP_DEFINITIONS
-DataAvailabilityReport = _pipe.DataAvailabilityReport
 WorkflowResult = _pipe.WorkflowResult
 build_pipeline_stepper_dot = _pipe.build_pipeline_stepper_dot
-discover_and_announce_data = _pipe.discover_and_announce_data
-run_analysis_after_confirmation = _pipe.run_analysis_after_confirmation
-
+extract_initial_variables = _pipe.extract_initial_variables
+expand_domain_variables = _pipe.expand_domain_variables
+discover_proxies_and_available_dag = _pipe.discover_proxies_and_available_dag
+run_gnn_xai_and_translation = _pipe.run_gnn_xai_and_translation
 
 st.set_page_config(
-    page_title="causacheck — Cohort-Consistent Causal & Temporal GNN Engine",
+    page_title="causacheck — Interactive Domain-to-GNN Causal Engine",
     layout="wide",
 )
 
 st.title("causacheck")
 st.caption(
-    "Variable-agnostic 9-step causal workflow: claim parsing, metadata-driven catalog grounding, "
-    "real-data & DAG review before synthetic fallback, Temporal GNN, XAI & scope-bounded synthesis."
+    "Interactive flow: (1) Extract & confirm influencing/depending variables -> "
+    "(2) Expand domain variables & draw domain DAG -> (3) Match metadata proxies & announce available-data DAG -> "
+    "(4) Train Temporal GNN, run SHAP & Graph Explainer (XAI), and translate to simple language."
 )
 
-if "pending_report" not in st.session_state:
-    st.session_state.pending_report = None
-if "workflow_result" not in st.session_state:
-    st.session_state.workflow_result = None
-if "active_question" not in st.session_state:
-    st.session_state.active_question = ""
+for key, default in {
+    "extraction_report": None,
+    "domain_report": None,
+    "availability_report": None,
+    "workflow_result": None,
+    "active_question": "",
+}.items():
+    if key not in st.session_state:
+        st.session_state[key] = default
 
 question = st.text_input(
-    "Enter a causal claim or research question",
+    "Enter your causal question",
     placeholder="e.g., Does late marriage lead to increasing divorce rates?",
 )
 
-run_clicked = st.button("Discover Data, Map Columns & Preview DAG", type="primary")
-
-stepper_placeholder = st.empty()
-stepper_placeholder.graphviz_chart(build_pipeline_stepper_dot(active_step=0))
-
-if run_clicked:
+if st.button("1. Extract Influencing & Depending Variables", type="primary"):
     if not question.strip():
-        st.warning("Please enter a causal claim or research question first.")
+        st.warning("Please enter a question first.")
         st.stop()
-
+    st.session_state.extraction_report = extract_initial_variables(question.strip())
+    st.session_state.domain_report = None
+    st.session_state.availability_report = None
     st.session_state.workflow_result = None
-    st.session_state.pending_report = None
     st.session_state.active_question = question.strip()
 
-    progress_bar = st.progress(0.0)
-    status_box = st.status(
-        "Inspecting real data, metadata mappings & causal DAG before synthetic fallback (Steps 1–4)...",
-        expanded=True,
+stepper = st.empty()
+stepper.graphviz_chart(build_pipeline_stepper_dot(active_step=1))
+
+ext = st.session_state.extraction_report
+if ext is not None and st.session_state.domain_report is None:
+    st.divider()
+    st.subheader("Step 1 — Confirm Your Extracted Variables")
+    st.write(
+        "Please confirm whether we have truly understood your "
+        "**influencing variable** and **depending variable**:"
     )
-    step_slots = {step_num: st.empty() for step_num, _, _ in STEP_DEFINITIONS}
-
-    for step_num, title, desc in STEP_DEFINITIONS:
-        step_slots[step_num].info(f"**Step {step_num}: {title}** — {desc} *(Pending)*")
-
-    _run_start = _time.monotonic()
-
-    def on_discovery_progress(step_num: int, msg: str) -> None:
-        elapsed = _time.monotonic() - _run_start
-        progress_bar.progress(min(max(step_num / len(STEP_DEFINITIONS), 0.0), 1.0))
-        status_box.write(f"[{elapsed:.1f}s] {msg}")
-        stepper_placeholder.graphviz_chart(build_pipeline_stepper_dot(active_step=step_num))
-        for s_num, s_title, s_desc in STEP_DEFINITIONS:
-            if s_num < step_num:
-                step_slots[s_num].success(f"**Step {s_num}: {s_title}** — {s_desc} *(Done)*")
-            elif s_num == step_num:
-                step_slots[s_num].info(f"**Step {s_num}: {s_title}** — {msg}")
-
-    try:
-        report = discover_and_announce_data(
-            st.session_state.active_question,
-            progress_cb=on_discovery_progress,
+    col_a, col_b = st.columns(2)
+    inf_input = col_a.text_input(
+        "Influencing Variable (Cause / Treatment)", value=ext.influencing_variable
+    )
+    dep_input = col_b.text_input(
+        "Depending Variable (Effect / Outcome)", value=ext.depending_variable
+    )
+    if st.button("Yes, Confirmed — Find Domain Variables & Draw Domain DAG", type="primary"):
+        st.session_state.domain_report = expand_domain_variables(
+            ext,
+            confirmed_influencing=inf_input,
+            confirmed_depending=dep_input,
         )
-        st.session_state.pending_report = report
-        status_box.update(
-            label="Steps 1–4 complete — review real data, metadata mappings & DAG before synthetic fallback",
+        st.session_state.availability_report = None
+        st.session_state.workflow_result = None
+        st.rerun()
+
+dom = st.session_state.domain_report
+if dom is not None and st.session_state.availability_report is None:
+    st.divider()
+    st.subheader("Step 2 — Domain Knowledge Expansion & Domain DAG")
+    st.write(
+        f"**Confirmed Influencing Variable:** {dom.influencing_variable} | "
+        f"**Confirmed Depending Variable:** {dom.depending_variable}"
+    )
+    st.graphviz_chart(dom.domain_dag_dot)
+    if st.button("Check Metadata Proxies & Available Data for This DAG", type="primary"):
+        prog = st.progress(0.25)
+        status = st.status("Searching data sources & matching metadata proxies...", expanded=True)
+
+        def _on_proxy_prog(step_num: int, msg: str) -> None:
+            prog.progress(min(max(step_num / 9.0, 0.0), 1.0))
+            status.write(msg)
+
+        avail = discover_proxies_and_available_dag(dom, progress_cb=_on_proxy_prog)
+        st.session_state.availability_report = avail
+        status.update(label="Data & proxy check complete", state="complete", expanded=False)
+        st.rerun()
+
+avail = st.session_state.availability_report
+if avail is not None and st.session_state.workflow_result is None:
+    st.divider()
+    st.markdown(avail.announcement_text)
+
+    st.subheader("Metadata Proxy Matching per Domain DAG Variable")
+    st.dataframe(avail.proxy_mapping_df, use_container_width=True)
+
+    st.subheader("Available-Data DAG (Limited Only to Variables With Available Data)")
+    st.graphviz_chart(avail.available_dag_dot)
+
+    can_train = len(avail.available_node_specs) >= 2
+    if not can_train:
+        st.warning(
+            "Fewer than 2 variables have confirmed available real data, so the Temporal GNN "
+            "cannot be trained on an available-data DAG."
+        )
+    elif st.button(
+        "Yes, I Agree — Train Temporal GNN, Run SHAP & Graph Explainer, and Translate",
+        type="primary",
+    ):
+        prog = st.progress(4 / 9.0)
+        status = st.status("Training Temporal GNN & running XAI...", expanded=True)
+        t0 = _time.monotonic()
+
+        def _on_gnn_prog(step_num: int, msg: str) -> None:
+            prog.progress(min(max(step_num / 9.0, 0.0), 1.0))
+            status.write(f"[{_time.monotonic() - t0:.1f}s] {msg}")
+            stepper.graphviz_chart(build_pipeline_stepper_dot(active_step=step_num))
+
+        res = run_gnn_xai_and_translation(avail, confirmed=True, progress_cb=_on_gnn_prog)
+        st.session_state.workflow_result = res
+        prog.progress(1.0)
+        status.update(
+            label="Completed Temporal GNN, SHAP & Graph Explainer, and simple-language translation",
             state="complete",
             expanded=False,
         )
-    except Exception as exc:
-        status_box.update(label="Discovery failed", state="error")
-        st.error(f"Pipeline error: {exc}")
-        st.stop()
+        st.rerun()
 
-pending_report: DataAvailabilityReport | None = st.session_state.pending_report
-if pending_report is not None and st.session_state.workflow_result is None:
+res = st.session_state.workflow_result
+if isinstance(res, WorkflowResult):
+    stepper.graphviz_chart(build_pipeline_stepper_dot(active_step=9))
     st.divider()
-    st.markdown(pending_report.announcement_text)
+    st.subheader("Simple-Language Explanation of SHAP & Graph Explainer (XAI)")
+    st.markdown(res.summary)
 
-    st.subheader("Prompt Variable ↔ Dataset Column Metadata Mapping")
-    if pending_report.mapping_df is not None and not pending_report.mapping_df.empty:
-        st.dataframe(pending_report.mapping_df, use_container_width=True)
+    st.subheader("Available-Data DAG Used in Temporal GNN")
+    st.graphviz_chart(res.dot_graph)
 
-    st.subheader("Causal DAG Preview (Before Synthetic Fallback & Modeling)")
-    if pending_report.dag_dot_graph:
-        st.graphviz_chart(pending_report.dag_dot_graph)
+    col1, col2 = st.columns(2)
+    with col1:
+        st.subheader("SHAP / Feature Importance")
+        st.bar_chart(res.shap_df["Attribution Score"])
+        st.dataframe(res.shap_df, use_container_width=True)
+    with col2:
+        st.subheader("Graph Explainer / Pathway Importance")
+        st.dataframe(res.edge_xai_df, use_container_width=True)
 
-    st.subheader("Cohort Provenance Details")
-    st.dataframe(pending_report.provenance_df, use_container_width=True)
-
-    real_vars_count = len(pending_report.scope_summary.get("available_attributes", []))
-    missing_vars = (
-        pending_report.synthetic_suggestions
-        or pending_report.scope_summary.get("synthetic_attributes", [])
-    )
-
-    allow_synth = True
-    if missing_vars:
-        if real_vars_count == 0:
-            allow_synth = st.checkbox(
-                "Allow 100% synthetic / modeled fallback (0 real same-cohort variables found)",
-                value=False,
-            )
-        else:
-            allow_synth = st.checkbox(
-                f"Apply synthetic / modeled fallback for unconfirmed variable(s): {', '.join(missing_vars)}",
-                value=True,
-            )
-
-    confirm_disabled = bool(missing_vars and real_vars_count == 0 and not allow_synth)
-    if st.button(
-        "Confirm & Run Remaining Steps (Steps 5–9)",
-        type="primary",
-        disabled=confirm_disabled,
-    ):
-        progress_bar = st.progress(4 / len(STEP_DEFINITIONS))
-        status_box = st.status(
-            "Running alignment diagnostics, Temporal GNN, XAI & synthesis (Steps 5–9)...",
-            expanded=True,
-        )
-        step_slots = {step_num: st.empty() for step_num, _, _ in STEP_DEFINITIONS}
-        for s_num, s_title, s_desc in STEP_DEFINITIONS:
-            if s_num <= 4:
-                step_slots[s_num].success(f"**Step {s_num}: {s_title}** — {s_desc} *(Done)*")
-            else:
-                step_slots[s_num].info(f"**Step {s_num}: {s_title}** — {s_desc} *(Pending)*")
-
-        _run_start = _time.monotonic()
-
-        def on_analysis_progress(step_num: int, msg: str) -> None:
-            elapsed = _time.monotonic() - _run_start
-            progress_bar.progress(min(max(step_num / len(STEP_DEFINITIONS), 0.0), 1.0))
-            status_box.write(f"[{elapsed:.1f}s] {msg}")
-            stepper_placeholder.graphviz_chart(build_pipeline_stepper_dot(active_step=step_num))
-            for s_num, s_title, s_desc in STEP_DEFINITIONS:
-                if s_num < step_num:
-                    step_slots[s_num].success(f"**Step {s_num}: {s_title}** — {s_desc} *(Done)*")
-                elif s_num == step_num:
-                    step_slots[s_num].info(f"**Step {s_num}: {s_title}** — {msg}")
-
-        try:
-            res = run_analysis_after_confirmation(
-                pending_report,
-                confirmed=True,
-                allow_all_synthetic=allow_synth,
-                progress_cb=on_analysis_progress,
-            )
-            st.session_state.workflow_result = res
-            progress_bar.progress(1.0)
-            status_box.update(label="Completed all 9 steps", state="complete", expanded=False)
-            for s_num, s_title, s_desc in STEP_DEFINITIONS:
-                step_slots[s_num].success(f"**Step {s_num}: {s_title}** — {s_desc} *(Complete)*")
-        except Exception as exc:
-            status_box.update(label="Analysis failed", state="error")
-            st.error(f"Pipeline error: {exc}")
-            st.stop()
-
-result = st.session_state.workflow_result
-if isinstance(result, WorkflowResult):
-    stepper_placeholder.graphviz_chart(build_pipeline_stepper_dot(active_step=9))
-    st.divider()
-
-    col1, col2, col3, col4 = st.columns(4)
-    col1.metric("Test RMSE", result.metrics.get("test_rmse"))
-    col2.metric("Test MAE", result.metrics.get("test_mae"))
-    col3.metric(
-        "Train / Test Windows",
-        f"{result.metrics.get('train_samples')} / {result.metrics.get('test_samples')}",
-    )
-    col4.metric("LLM Active", "Yes" if result.llm_used else "Fallback")
-
-    st.info(result.data_source_note)
-
-    cohort_str = result.scope_summary.get("cohort", "None")
-    avail_reg_str = ", ".join(result.scope_summary.get("available_regions", []))
-    avail_attr_str = ", ".join(result.scope_summary.get("available_attributes", [])) or "None"
-    synth_attr_str = ", ".join(result.scope_summary.get("synthetic_attributes", [])) or "None"
-    excl_str = ", ".join(result.scope_summary.get("excluded_cross_cohort", [])) or "None"
-    st.caption(
-        f"Cohort & Scope — Locked Cohort: {cohort_str} | "
-        f"Requested Region: {result.scope_summary.get('requested_region')} | "
-        f"Available Regions: {avail_reg_str} | "
-        f"Observed Attributes: {avail_attr_str} | "
-        f"Synthetic Attributes: {synth_attr_str} | "
-        f"Excluded Cross-Cohort: {excl_str}"
-    )
-
-    tab1, tab2, tab3, tab4 = st.tabs([
-        "Verdict & Caveats",
-        "Causal DAG & XAI",
-        "Catalog & Grounding",
-        "Provenance & Diagnostics",
-    ])
-
-    with tab1:
-        st.subheader("Scope-Bounded Synthesis & Causal Caveats")
-        st.markdown(result.summary)
-        st.caption(f"Attribution method: {result.metrics.get('attribution_method')}")
-
-    with tab2:
-        st.subheader("Causal DAG")
-        st.graphviz_chart(result.dot_graph)
-
-        st.subheader("Node / Lag Feature Attribution")
-        st.bar_chart(result.shap_df["Attribution Score"])
-        st.dataframe(result.shap_df, use_container_width=True)
-
-        st.subheader("Edge-Ablation Sensitivity")
-        st.dataframe(result.edge_xai_df, use_container_width=True)
-
-        st.subheader("Provenance & Treatment Sensitivity Checks")
-        st.dataframe(result.sensitivity_df, use_container_width=True)
-
-    with tab3:
-        st.subheader("Parsed Claim & Cohort Scope")
-        st.json({"claim": result.claim, "scope": result.scope_summary})
-
-        st.subheader("Step 2 — Discovered Catalog Candidates")
-        st.dataframe(result.catalog_df, use_container_width=True)
-
-        st.subheader("Step 3 — Data-Grounded Variables & Bindings")
-        st.dataframe(result.indicators, use_container_width=True)
-
-    with tab4:
-        st.subheader("Step 4 — Series Provenance & Cohort Lock")
-        st.dataframe(result.provenance_df, use_container_width=True)
-
-        st.subheader("Step 5 — Alignment & Statistical Diagnostics")
-        st.dataframe(result.diagnostics_df, use_container_width=True)
-
-        st.subheader("Aligned Time Series")
-        st.line_chart(result.timeseries)
-        st.dataframe(result.timeseries.tail(24), use_container_width=True)
+    with st.expander("Diagnostics, Provenance & Aligned Data"):
+        st.dataframe(res.provenance_df, use_container_width=True)
+        st.dataframe(res.diagnostics_df, use_container_width=True)
+        st.line_chart(res.timeseries)
