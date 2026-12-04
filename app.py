@@ -6,14 +6,14 @@ from pipeline import STEP_DEFINITIONS, build_pipeline_stepper_dot, run_full_caus
 
 
 st.set_page_config(
-    page_title="causacheck — Data-Grounded Causal & Temporal GNN Engine",
+    page_title="causacheck — Scope-Bounded Causal & Temporal GNN Engine",
     layout="wide",
 )
 
 st.title("causacheck")
 st.caption(
-    "9-step data-grounded causal workflow: claim parsing, catalog discovery (FRED / Eurostat / World Bank), "
-    "grounded variable selection, provenance tracking, alignment diagnostics, Temporal GNN & XAI."
+    "Variable-agnostic 9-step causal workflow: claim parsing, catalog discovery, grounded variable selection, "
+    "region-aware retrieval & provenance, alignment diagnostics, Temporal GNN, XAI & scope-bounded synthesis."
 )
 
 question = st.text_input(
@@ -73,6 +73,16 @@ if run_clicked:
 
     st.info(result.data_source_note)
 
+    avail_reg_str = ", ".join(result.scope_summary.get("available_regions", []))
+    avail_attr_str = ", ".join(result.scope_summary.get("available_attributes", [])) or "None"
+    synth_attr_str = ", ".join(result.scope_summary.get("synthetic_attributes", [])) or "None"
+    st.caption(
+        f"Empirical Scope — Requested Region: {result.scope_summary.get('requested_region')} | "
+        f"Available Data Regions: {avail_reg_str} | "
+        f"Observed Attributes: {avail_attr_str} | "
+        f"Synthetic Attributes: {synth_attr_str}"
+    )
+
     tab1, tab2, tab3, tab4 = st.tabs([
         "Verdict & Caveats",
         "Causal DAG & XAI",
@@ -81,7 +91,7 @@ if run_clicked:
     ])
 
     with tab1:
-        st.subheader("Synthesis & Causal Caveats")
+        st.subheader("Scope-Bounded Synthesis & Causal Caveats")
         st.markdown(result.summary)
         st.caption(f"Attribution method: {result.metrics.get('attribution_method')}")
 
@@ -100,8 +110,8 @@ if run_clicked:
         st.dataframe(result.sensitivity_df, use_container_width=True)
 
     with tab3:
-        st.subheader("Parsed Claim")
-        st.json(result.claim)
+        st.subheader("Parsed Claim & Empirical Scope")
+        st.json({"claim": result.claim, "scope": result.scope_summary})
 
         st.subheader("Step 2 — Discovered Catalog Candidates")
         st.dataframe(result.catalog_df, use_container_width=True)
@@ -110,7 +120,7 @@ if run_clicked:
         st.dataframe(result.indicators, use_container_width=True)
 
     with tab4:
-        st.subheader("Step 4 — Series Provenance")
+        st.subheader("Step 4 — Series Provenance & Effective Regions")
         st.dataframe(result.provenance_df, use_container_width=True)
 
         st.subheader("Step 5 — Alignment & Statistical Diagnostics")
