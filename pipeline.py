@@ -65,13 +65,51 @@ def _get_gemini_api_key() -> str:
     )
 
 
-def _get_gemini_models() -> list[str]:
+def _redact_secret(text: str, api_key: str) -> str:
+    cleaned = re.sub(r"([?&]key=)[^&\s]+", r"\1REDACTED", text)
+    if api_key:
+        cleaned = cleaned.replace(api_key, "REDACTED")
+    return cleaned
+
+
+def _discover_gemini_models(api_key: str) -> list[str]:
+    try:
+        r = requests.get(
+            f"https://generativelanguage.googleapis.com/v1beta/models?key={api_key}",
+            timeout=10,
+        )
+        r.raise_for_status()
+        models = r.json().get("models", [])
+        usable: list[str] = []
+        for m in models:
+            methods = m.get("supportedGenerationMethods", [])
+            name = str(m.get("name", "")).removeprefix("models/")
+            if "generateContent" in methods and "gemini" in name.lower():
+                usable.append(name)
+        preferred = [
+            n for n in usable if "flash" in n.lower() or "hydrogen" in n.lower() or "neon" in n.lower()
+        ] + [
+            n for n in usable if n not in [x for x in usable if "flash" in x.lower() or "hydrogen" in x.lower() or "neon" in x.lower()]
+        ]
+        return preferred[:5]
+    except Exception:
+        return []
+
+
+def _get_gemini_models(api_key: str = "") -> list[str]:
     configured = _get_secret_or_env("GEMINI_MODEL", "")
     candidates = [
         m.strip()
-        for m in [configured, "gemini-2.5-flash", "gemini-2.0-flash"]
+        for m in [
+            configured,
+            "gemini-4-hydrogen",
+            "gemini-4-neon",
+            "gemini-3.5-flash-lite",
+        ]
         if m.strip()
     ]
+    if api_key:
+        candidates.extend(_discover_gemini_models(api_key))
     seen: list[str] = []
     for m in candidates:
         if m not in seen:
@@ -85,7 +123,7 @@ def _call_gemini_json(prompt: str) -> tuple[dict[str, Any] | None, str | None]:
         return None, "GEMINI_API_KEY not found in environment or Streamlit secrets."
 
     last_error: str | None = None
-    for model_name in _get_gemini_models():
+    for model_name in _get_gemini_models(api_key):
         try:
             url = (
                 f"https://generativelanguage.googleapis.com/v1beta/models/"
@@ -115,7 +153,7 @@ def _call_gemini_json(prompt: str) -> tuple[dict[str, Any] | None, str | None]:
                 return parsed, None
             last_error = f"{model_name}: JSON root is not an object"
         except Exception as exc:
-            last_error = f"{model_name}: {exc}"
+            last_error = f"{model_name}: {_redact_secret(str(exc), api_key)}"
 
     return None, last_error or "Unknown Gemini error"
 
@@ -126,7 +164,7 @@ def _call_gemini_text(prompt: str) -> tuple[str | None, str | None]:
         return None, "GEMINI_API_KEY not found in environment or Streamlit secrets."
 
     last_error: str | None = None
-    for model_name in _get_gemini_models():
+    for model_name in _get_gemini_models(api_key):
         try:
             url = (
                 f"https://generativelanguage.googleapis.com/v1beta/models/"
@@ -151,7 +189,7 @@ def _call_gemini_text(prompt: str) -> tuple[str | None, str | None]:
                 return text, None
             last_error = f"{model_name}: empty text response from Gemini"
         except Exception as exc:
-            last_error = f"{model_name}: {exc}"
+            last_error = f"{model_name}: {_redact_secret(str(exc), api_key)}"
 
     return None, last_error or "Unknown Gemini error"
 
