@@ -17,11 +17,12 @@ st.caption(
     "8-Step Pipeline: Claim & Variables -> Proxies & Provenance -> Causal DAG -> Temporal GNN & XAI -> Synthesis"
 )
 
-default_q = (
-    "Does a depreciation of the euro against the US dollar "
-    "cause higher inflation in the euro area?"
+question = st.text_area(
+    "Claim / Research Question:",
+    value="",
+    placeholder="Enter any causal claim or research question...",
+    height=75,
 )
-question = st.text_area("Claim / Research Question:", value=default_q, height=75)
 run_clicked = st.button("Run Full 8-Step Workflow", type="primary")
 
 if "workflow_result" not in st.session_state:
@@ -65,6 +66,8 @@ if run_clicked and question.strip():
         status.update(label="Workflow completed!", state="complete", expanded=False)
 
     st.session_state.workflow_result = res
+elif run_clicked and not question.strip():
+    st.warning("Please enter a causal claim or research question before running the workflow.")
 
 res = st.session_state.workflow_result
 
@@ -119,4 +122,4 @@ if res is not None:
         st.dataframe(res.timeseries.tail(12), use_container_width=True)
         st.line_chart(res.timeseries.tail(36))
 else:
-    st.write("Click **Run Full 8-Step Workflow** to execute Steps 1 through 8.")
+    st.write("Enter a question above and click **Run Full 8-Step Workflow** to execute Steps 1 through 8.")
