@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 import os
 import re
@@ -372,7 +373,7 @@ def _load_world_bank_indicators() -> list[tuple[str, str]]:
         return _WB_INDICATOR_CACHE
     try:
         r = requests.get(
-            "https://api.worldbank.org/v2/indicator",
+            "[https://api.worldbank.org/v2/indicator](https://api.worldbank.org/v2/indicator)",
             params={"format": "json", "per_page": 10000},
             timeout=5,
         )
@@ -441,7 +442,7 @@ def _search_fred_catalog(query: str, limit: int = 4) -> list[dict[str, str]]:
     if fred_key:
         try:
             r = requests.get(
-                "https://api.stlouisfed.org/fred/series/search",
+                "[https://api.stlouisfed.org/fred/series/search](https://api.stlouisfed.org/fred/series/search)",
                 params={"search_text": cleaned, "api_key": fred_key, "file_type": "json", "limit": limit},
                 timeout=4,
             )
@@ -456,7 +457,7 @@ def _search_fred_catalog(query: str, limit: int = 4) -> list[dict[str, str]]:
     if not found:
         try:
             r = requests.get(
-                "https://fred.stlouisfed.org/tags/series",
+                "[https://fred.stlouisfed.org/tags/series](https://fred.stlouisfed.org/tags/series)",
                 params={"t": cleaned},
                 timeout=3.5,
                 headers={"User-Agent": "Mozilla/5.0"},
@@ -536,6 +537,358 @@ def _search_owid_catalog(query: str, limit: int = 2) -> list[dict[str, str]]:
     ]
 
 
+_DESTATIS_CATALOG: list[tuple[str, str, set[str]]] = [
+    ("12411-0001", "Population by sex, age, and region — Destatis (Germany)", {"population", "demography", "demographic", "age", "germany", "deutschland"}),
+    ("12613-0001", "Live births, deaths, and natural balance — Destatis (Germany)", {"birth", "births", "fertility", "death", "deaths", "mortality", "germany"}),
+    ("13231-0001", "Registered unemployment and labor market — Destatis (Germany)", {"unemployment", "employment", "labor", "labour", "jobs", "germany"}),
+    ("81000-0001", "Gross domestic product and national accounts — Destatis (Germany)", {"gdp", "economy", "economic", "growth", "income", "germany"}),
+]
+
+
+_OECD_CATALOG: list[tuple[str, str, set[str]]] = [
+    ("OECD.SDD.STS,DSD_STES@DF_CLI,1.0", "Composite leading indicator & business cycle (OECD)", {"economy", "economic", "growth", "gdp", "cycle", "oecd"}),
+    ("OECD.ELS.SAE,DSD_LFS@DF_IALFS_UNE_M,1.0", "Monthly unemployment rate (OECD)", {"unemployment", "employment", "labor", "labour", "jobs", "oecd"}),
+    ("OECD.SDD.TPS,DSD_PDB@DF_PDB_LV,1.0", "GDP per capita and productivity levels (OECD)", {"gdp", "income", "productivity", "economy", "oecd"}),
+]
+
+_IMF_CATALOG: list[tuple[str, str, set[str]]] = [
+    ("NGDP_RPCH", "Real GDP growth, annual % change — IMF WEO", {"gdp", "growth", "economy", "economic", "imf"}),
+    ("PCPIPCH", "Inflation rate, average consumer prices — IMF WEO", {"inflation", "prices", "cpi", "economy", "imf"}),
+    ("LUR", "Unemployment rate — IMF WEO", {"unemployment", "employment", "labor", "labour", "imf"}),
+    ("GGXWDG_NGDP", "General government gross debt (% of GDP) — IMF WEO", {"debt", "fiscal", "government", "deficit", "imf"}),
+]
+
+_UN_WHO_ILO_CATALOG: list[tuple[str, str, set[str]]] = [
+    ("WHOSIS_000001", "Life expectancy at birth (years) — WHO GHO", {"life", "expectancy", "mortality", "longevity", "health", "who"}),
+    ("MDG_0000000001", "Under-five mortality rate — WHO GHO", {"child", "mortality", "infant", "death", "health", "who"}),
+    ("UNE_2EAP_SEX_AGE_RT_A", "Unemployment rate by sex and age — ILOSTAT", {"unemployment", "employment", "labor", "labour", "wages", "ilo"}),
+    ("POP_2POP_SEX_AGE_GEO_NB", "Total population estimates — UN / ILO", {"population", "demography", "demographic", "un"}),
+]
+
+_ONS_CATALOG: list[tuple[str, str, set[str]]] = [
+    ("LMS", "Labour market statistics & employment — ONS (UK)", {"unemployment", "employment", "labor", "labour", "jobs", "uk", "britain", "ons"}),
+    ("UKEA", "UK economic accounts & national output — ONS (UK)", {"gdp", "economy", "economic", "growth", "uk", "britain", "ons"}),
+]
+
+_DOMAIN_CLIMATE_CATALOG: list[tuple[str, str, set[str]]] = [
+    ("temperature_2m", "Near-surface air temperature (Open-Meteo Climate API)", {"climate", "temperature", "weather", "heat", "warming", "environment"}),
+    ("precipitation_sum", "Precipitation volume (Open-Meteo Climate API)", {"rainfall", "precipitation", "drought", "climate", "weather", "environment"}),
+]
+
+
+def _search_oecd_catalog(query: str, limit: int = 2) -> list[dict[str, str]]:
+    tokens = set(_extract_keywords(query))
+    if not tokens:
+        return []
+    scored = [(len(tokens & kw), code, title) for code, title, kw in _OECD_CATALOG if tokens & kw]
+    scored.sort(reverse=True)
+    return [{"source": "OECD", "id": code, "name": title} for _, code, title in scored[:limit]]
+
+
+def _search_imf_catalog(query: str, limit: int = 2) -> list[dict[str, str]]:
+    tokens = set(_extract_keywords(query))
+    if not tokens:
+        return []
+    scored = [(len(tokens & kw), code, title) for code, title, kw in _IMF_CATALOG if tokens & kw]
+    scored.sort(reverse=True)
+    return [{"source": "IMF", "id": code, "name": title} for _, code, title in scored[:limit]]
+
+
+def _search_un_who_ilo_catalog(query: str, limit: int = 2) -> list[dict[str, str]]:
+    tokens = set(_extract_keywords(query))
+    if not tokens:
+        return []
+    scored = [(len(tokens & kw), code, title) for code, title, kw in _UN_WHO_ILO_CATALOG if tokens & kw]
+    scored.sort(reverse=True)
+    return [{"source": "UN/WHO/ILO", "id": code, "name": title} for _, code, title in scored[:limit]]
+
+
+def _search_ons_catalog(query: str, limit: int = 2) -> list[dict[str, str]]:
+    tokens = set(_extract_keywords(query))
+    if not tokens:
+        return []
+    scored = [(len(tokens & kw), code, title) for code, title, kw in _ONS_CATALOG if tokens & kw]
+    scored.sort(reverse=True)
+    return [{"source": "ONS", "id": code, "name": title} for _, code, title in scored[:limit]]
+
+
+def _search_domain_climate_catalog(query: str, limit: int = 2) -> list[dict[str, str]]:
+    tokens = set(_extract_keywords(query))
+    if not tokens:
+        return []
+    scored = [(len(tokens & kw), code, title) for code, title, kw in _DOMAIN_CLIMATE_CATALOG if tokens & kw]
+    scored.sort(reverse=True)
+    return [{"source": "Open-Meteo", "id": code, "name": title} for _, code, title in scored[:limit]]
+
+
+def _fetch_oecd_series(flow_id: str, region: str, start_date: str = "2000-01-01") -> tuple[str, pd.Series] | None:
+    country = _resolve_wb_country(region)
+    clean_flow = re.sub(r"[^A-Za-z0-9_.,@\-]", "", str(flow_id).strip())
+    if not clean_flow:
+        return None
+    url = f"[https://sdmx.oecd.org/public/rest/data/](https://sdmx.oecd.org/public/rest/data/){clean_flow}/{country}...?startPeriod=2000&format=csvfilewithlabels"
+    try:
+        r = requests.get(url, timeout=5, headers={"User-Agent": "causacheck/1.0"})
+        r.raise_for_status()
+        df_csv = pd.read_csv(StringIO(r.text))
+        if df_csv.empty:
+            return None
+        time_col = next((c for c in df_csv.columns if "TIME_PERIOD" in c.upper() or "PERIOD" in c.upper() or "DATE" in c.upper()), None)
+        val_col = next((c for c in df_csv.columns if "OBS_VALUE" in c.upper() or "VALUE" in c.upper()), None)
+        if not time_col or not val_col:
+            return None
+        pairs: list[tuple[pd.Timestamp, float]] = []
+        for _, row in df_csv.iterrows():
+            t_str = str(row[time_col]).strip()
+            try:
+                val = float(row[val_col])
+            except Exception:
+                continue
+            m = re.match(r"^(\d{4})(?:-(\d{2}))?", t_str)
+            if m and np.isfinite(val):
+                yr = int(m.group(1))
+                mo = int(m.group(2)) if m.group(2) else 12
+                pairs.append((pd.Timestamp(yr, mo, 1) + pd.offsets.MonthEnd(0), val))
+        if len(pairs) < 6:
+            return None
+        s = pd.Series([v for _, v in pairs], index=pd.DatetimeIndex([d for d, _ in pairs]))
+        aligned = _to_monthly_stationary(s, series_tag=clean_flow, start_date=start_date)
+        return (country, aligned) if aligned is not None else None
+    except Exception:
+        return None
+
+
+def _fetch_imf_series(indicator: str, region: str, start_date: str = "2000-01-01") -> tuple[str, pd.Series] | None:
+    country = _resolve_wb_country(region)
+    clean_ind = re.sub(r"[^A-Za-z0-9_]", "", str(indicator).strip().upper())
+    if not clean_ind:
+        return None
+    url = f"[https://www.imf.org/external/datamapper/api/v1/](https://www.imf.org/external/datamapper/api/v1/){clean_ind}/{country}"
+    try:
+        r = requests.get(url, timeout=5, headers={"User-Agent": "causacheck/1.0"})
+        r.raise_for_status()
+        payload = r.json()
+        yr_map = payload.get("values", {}).get(clean_ind, {}).get(country, {})
+        if not isinstance(yr_map, dict) or not yr_map:
+            return None
+        pairs: list[tuple[pd.Timestamp, float]] = []
+        for yr_str, v in yr_map.items():
+            if str(yr_str).isdigit() and v is not None:
+                try:
+                    val = float(v)
+                except Exception:
+                    continue
+                if np.isfinite(val):
+                    pairs.append((pd.Timestamp(f"{yr_str}-12-31"), val))
+        if len(pairs) < 6:
+            return None
+        s = pd.Series([v for _, v in pairs], index=pd.DatetimeIndex([d for d, _ in pairs]))
+        aligned = _to_monthly_stationary(s, series_tag=clean_ind, start_date=start_date)
+        return (country, aligned) if aligned is not None else None
+    except Exception:
+        return None
+
+
+def _fetch_who_series(indicator: str, region: str, start_date: str = "2000-01-01") -> tuple[str, pd.Series] | None:
+    country = _resolve_wb_country(region)
+    clean_ind = re.sub(r"[^A-Za-z0-9_]", "", str(indicator).strip().upper())
+    if not clean_ind:
+        return None
+    try:
+        r = requests.get(f"[https://ghoapi.azureedge.net/api/](https://ghoapi.azureedge.net/api/){clean_ind}", timeout=5)
+        r.raise_for_status()
+        rows = r.json().get("value", [])
+        if not isinstance(rows, list):
+            return None
+        pairs: list[tuple[pd.Timestamp, float]] = []
+        for row in rows:
+            spatial = str(row.get("SpatialDim", "")).strip().upper()
+            if country != "WLD" and spatial != country:
+                continue
+            yr = str(row.get("TimeDim", "")).strip()
+            val_raw = row.get("NumericValue")
+            if yr.isdigit() and val_raw is not None:
+                try:
+                    val = float(val_raw)
+                except Exception:
+                    continue
+                if np.isfinite(val):
+                    pairs.append((pd.Timestamp(f"{yr}-12-31"), val))
+        if len(pairs) < 6:
+            return None
+        s = pd.Series([v for _, v in pairs], index=pd.DatetimeIndex([d for d, _ in pairs]))
+        aligned = _to_monthly_stationary(s, series_tag=clean_ind, start_date=start_date)
+        return (country if country != "WLD" else "GLOBAL", aligned) if aligned is not None else None
+    except Exception:
+        return None
+
+
+def _fetch_ons_series(dataset_id: str, start_date: str = "2000-01-01") -> tuple[str, pd.Series] | None:
+    clean_id = re.sub(r"[^A-Za-z0-9_\-]", "", str(dataset_id).strip().lower())
+    if not clean_id:
+        return None
+    try:
+        r = requests.get(f"[https://api.beta.ons.gov.uk/v1/datasets/](https://api.beta.ons.gov.uk/v1/datasets/){clean_id}/editions", timeout=5)
+        r.raise_for_status()
+        items = r.json().get("items", [])
+        if not items:
+            return None
+        latest_links = items[0].get("links", {}).get("latest_version", {})
+        ver_href = str(latest_links.get("href", "")).strip()
+        if not ver_href:
+            return None
+        vr = requests.get(f"{ver_href}/observations", params={"geography": "K02000001"}, timeout=5)
+        vr.raise_for_status()
+        obs = vr.json().get("observations", [])
+        pairs: list[tuple[pd.Timestamp, float]] = []
+        for row in obs:
+            t_raw = str(row.get("dimensions", {}).get("time", {}).get("id", "")).strip()
+            v_raw = row.get("observation")
+            if v_raw is None:
+                continue
+            try:
+                val = float(v_raw)
+            except Exception:
+                continue
+            m = re.match(r"^(\d{4})(?:-([A-Z0-9]+))?", t_raw)
+            if m and np.isfinite(val):
+                yr = int(m.group(1))
+                mo = 12
+                if m.group(2) and m.group(2).isdigit():
+                    mo = max(1, min(12, int(m.group(2))))
+                pairs.append((pd.Timestamp(yr, mo, 1) + pd.offsets.MonthEnd(0), val))
+        if len(pairs) < 6:
+            return None
+        s = pd.Series([v for _, v in pairs], index=pd.DatetimeIndex([d for d, _ in pairs]))
+        aligned = _to_monthly_stationary(s, series_tag=clean_id, start_date=start_date)
+        return ("GBR", aligned) if aligned is not None else None
+    except Exception:
+        return None
+
+
+def _fetch_open_meteo_climate(variable: str, region: str, start_date: str = "2000-01-01") -> tuple[str, pd.Series] | None:
+    coords_map = {
+        "DE": (51.1657, 10.4515, "DEU"),
+        "DEU": (51.1657, 10.4515, "DEU"),
+        "GERMANY": (51.1657, 10.4515, "DEU"),
+        "US": (39.8283, -98.5795, "USA"),
+        "USA": (39.8283, -98.5795, "USA"),
+        "UK": (54.0, -2.0, "GBR"),
+        "GBR": (54.0, -2.0, "GBR"),
+    }
+    lat, lon, reg_tag = coords_map.get((region or "").strip().upper(), (50.1109, 8.6821, "WLD"))
+    var_clean = re.sub(r"[^a-z0-9_]", "", str(variable).strip().lower())
+    if not var_clean:
+        return None
+    try:
+        r = requests.get(
+            "[https://archive-api.open-meteo.com/v1/archive](https://archive-api.open-meteo.com/v1/archive)",
+            params={
+                "latitude": lat,
+                "longitude": lon,
+                "start_date": "2000-01-01",
+                "end_date": "2024-12-31",
+                "daily": var_clean,
+            },
+            timeout=6,
+        )
+        r.raise_for_status()
+        daily = r.json().get("daily", {})
+        times = daily.get("time", [])
+        vals = daily.get(var_clean, [])
+        if not times or not vals or len(times) != len(vals):
+            return None
+        s = pd.Series(vals, index=pd.to_datetime(times))
+        aligned = _to_monthly_stationary(s, series_tag=var_clean, start_date=start_date)
+        return (reg_tag, aligned) if aligned is not None else None
+    except Exception:
+        return None
+
+
+def _wants_extra_sources(query: str, region: str) -> tuple[bool, bool, bool, bool]:
+    """
+    Returns (enable_de, enable_uk, enable_intl_orgs, enable_climate).
+    """
+    reg = (region or "").strip().upper()
+    toks = set(_extract_keywords(query))
+    enable_de = reg in {"DE", "DEU", "GERMANY", "DEUTSCHLAND"} or bool(toks & {"germany", "deutschland", "destatis"})
+    enable_uk = reg in {"UK", "GBR", "UNITED KINGDOM", "BRITAIN"} or bool(toks & {"uk", "britain", "ons"})
+    enable_intl = bool(
+        toks & {
+            "oecd", "imf", "who", "ilo", "health", "life", "mortality", "fertility",
+            "inflation", "debt", "fiscal", "productivity", "wages", "trade", "unemployment", "gdp",
+        }
+    )
+    enable_climate = bool(toks & {"climate", "temperature", "weather", "heat", "warming", "rainfall", "precipitation", "drought"})
+    return enable_de, enable_uk, enable_intl, enable_climate
+
+
+def _search_destatis_catalog(query: str, limit: int = 2) -> list[dict[str, str]]:
+    tokens = set(_extract_keywords(query))
+    if not tokens:
+        return []
+    scored: list[tuple[int, str, str]] = []
+    for code, title, kw in _DESTATIS_CATALOG:
+        hits = len(tokens & kw)
+        if hits > 0:
+            scored.append((hits, code, title))
+    scored.sort(reverse=True)
+    return [
+        {"source": "Destatis", "id": code, "name": title}
+        for _, code, title in scored[:limit]
+    ]
+
+
+def _fetch_destatis_series(table_code: str, start_date: str = "2000-01-01") -> tuple[str, pd.Series] | None:
+    """
+    Queries Destatis Genesis public CSV table endpoint when reachable; returns None
+    gracefully if blocked, unauthenticated, or unavailable so fallback/other cohorts proceed.
+    """
+    clean_code = re.sub(r"[^0-9\-]", "", str(table_code).strip())
+    if not clean_code:
+        return None
+    urls = [
+        f"[https://www-genesis.destatis.de/genesis/online/data?operation=table&code=](https://www-genesis.destatis.de/genesis/online/data?operation=table&code=){clean_code}&format=csv&language=en",
+        f"[https://www-genesis.destatis.de/genesis/online/data?operation=table&code=](https://www-genesis.destatis.de/genesis/online/data?operation=table&code=){clean_code}&format=csv&language=de",
+    ]
+    for url in urls:
+        try:
+            r = requests.get(url, timeout=6, headers={"User-Agent": "causacheck/1.0"})
+            r.raise_for_status()
+            txt = r.text.strip()
+            if not txt or "<html" in txt.lower():
+                continue
+            df_csv = pd.read_csv(StringIO(txt), sep=";", engine="python")
+            if df_csv.shape[1] < 2:
+                df_csv = pd.read_csv(StringIO(txt), sep=",", engine="python")
+            if df_csv.shape[1] < 2:
+                continue
+            time_col = df_csv.columns[0]
+            val_col = df_csv.columns[-1]
+            pairs: list[tuple[pd.Timestamp, float]] = []
+            for _, row in df_csv.iterrows():
+                t_raw = str(row[time_col]).strip()
+                v_raw = str(row[val_col]).strip().replace(",", ".")
+                m = re.match(r"^(\d{4})(?:[-.](\d{2}))?", t_raw)
+                try:
+                    val = float(v_raw)
+                except ValueError:
+                    continue
+                if m and np.isfinite(val):
+                    yr = int(m.group(1))
+                    mo = int(m.group(2)) if m.group(2) else 12
+                    end_day = pd.Timestamp(yr, mo, 1) + pd.offsets.MonthEnd(0)
+                    pairs.append((end_day, val))
+            if len(pairs) >= 6:
+                s = pd.Series([v for _, v in pairs], index=pd.DatetimeIndex([d for d, _ in pairs]))
+                aligned = _to_monthly_stationary(s, series_tag=clean_code, start_date=start_date)
+                if aligned is not None:
+                    return "DEU", aligned
+        except Exception:
+            continue
+    return None
+
+
 def discover_catalog_candidates(
     claim: dict[str, Any],
     max_seconds: float = 8.0,
@@ -559,16 +912,31 @@ def discover_catalog_candidates(
     seen_keys: set[tuple[str, str]] = set()
     rows: list[dict[str, str]] = []
 
+    region_for_search = str(claim.get("region", "WLD")).strip()
+    relevant_sources = _select_relevant_sources(claim)
     for q in clean_queries:
         if time.monotonic() > deadline:
             break
         q_hits: list[dict[str, str]] = []
-        q_hits.extend(_search_eurostat_catalog(q))
-        if time.monotonic() <= deadline:
+        if "Eurostat" in relevant_sources:
+            q_hits.extend(_search_eurostat_catalog(q))
+        if time.monotonic() <= deadline and "World Bank" in relevant_sources:
             q_hits.extend(_search_wb_catalog(q, limit=3))
-        if time.monotonic() <= deadline:
+        if time.monotonic() <= deadline and "OWID" in relevant_sources:
             q_hits.extend(_search_owid_catalog(q, limit=2))
-        if time.monotonic() <= deadline and (not q_hits or _get_fred_api_key()):
+        if time.monotonic() <= deadline and "Destatis" in relevant_sources:
+            q_hits.extend(_search_destatis_catalog(q, limit=2))
+        if time.monotonic() <= deadline and "ONS" in relevant_sources:
+            q_hits.extend(_search_ons_catalog(q, limit=2))
+        if time.monotonic() <= deadline and "OECD" in relevant_sources:
+            q_hits.extend(_search_oecd_catalog(q, limit=1))
+        if time.monotonic() <= deadline and "IMF" in relevant_sources:
+            q_hits.extend(_search_imf_catalog(q, limit=1))
+        if time.monotonic() <= deadline and "UN/WHO/ILO" in relevant_sources:
+            q_hits.extend(_search_un_who_ilo_catalog(q, limit=1))
+        if time.monotonic() <= deadline and "Open-Meteo" in relevant_sources:
+            q_hits.extend(_search_domain_climate_catalog(q, limit=2))
+        if time.monotonic() <= deadline and "FRED" in relevant_sources:
             q_hits.extend(_search_fred_catalog(q, limit=3))
 
         for item in q_hits:
@@ -595,36 +963,242 @@ def discover_catalog_candidates(
     return candidates, pd.DataFrame(rows)
 
 
+_SERIES_FETCH_CACHE: dict[tuple[str, str, str], tuple[float, tuple[str, str, str, pd.Series] | None]] = {}
+
+_SOURCE_DOMAIN_KEYWORDS: dict[str, set[str]] = {
+    "FRED": {"us", "usa", "united", "states", "fed", "federal", "treasury", "cpi", "inflation", "unemployment", "payroll", "yield", "interest", "economy", "economic", "gdp"},
+    "Eurostat": {"eu", "europe", "european", "euro", "eurostat", "divorce", "marriage", "fertility", "birth", "births", "mortality", "death", "population", "demography"},
+    "World Bank": {"world", "global", "country", "countries", "development", "income", "poverty", "gdp", "population", "health", "education", "trade", "emissions"},
+    "OWID": {"owid", "life", "expectancy", "mortality", "fertility", "urban", "co2", "carbon", "renewable", "renewables", "democracy", "rights", "population"},
+    "Destatis": {"germany", "deutschland", "german", "destatis", "genesis", "berlin", "munich", "bavaria", "population", "birth", "births", "unemployment", "gdp"},
+    "ONS": {"uk", "britain", "british", "england", "wales", "scotland", "ons", "labour", "labor", "unemployment", "employment", "gdp"},
+    "OECD": {"oecd", "productivity", "leading", "cycle", "unemployment", "gdp", "economy", "economic"},
+    "IMF": {"imf", "weo", "inflation", "debt", "fiscal", "deficit", "gdp", "growth", "unemployment"},
+    "UN/WHO/ILO": {"who", "ilo", "un", "health", "life", "expectancy", "mortality", "child", "infant", "wages", "labor", "labour", "unemployment", "population"},
+    "Open-Meteo": {"climate", "temperature", "weather", "heat", "warming", "rainfall", "precipitation", "drought", "environment"},
+}
+
+
+def _score_candidate_relevance(cand: dict[str, str], claim: dict[str, Any]) -> int:
+    """
+    Scores how relevant a catalog candidate is to the claim's treatment, outcome,
+    search terms, and region so low-value or off-domain probes are skipped first.
+    """
+    claim_text = " ".join([
+        str(claim.get("question", "")),
+        str(claim.get("treatment", "")),
+        str(claim.get("outcome", "")),
+        str(claim.get("region", "")),
+        " ".join(str(x) for x in (claim.get("search_terms") or [])),
+    ])
+    claim_tokens = set(_extract_keywords(claim_text))
+    cand_tokens = set(_extract_keywords(f"{cand.get('name', '')} {cand.get('id', '')} {cand.get('query', '')}"))
+
+    overlap = len(claim_tokens & cand_tokens)
+    src = str(cand.get("source", "")).strip()
+    src_kw = _SOURCE_DOMAIN_KEYWORDS.get(src, set())
+    domain_hits = len(claim_tokens & src_kw)
+
+    region_up = str(claim.get("region", "")).strip().upper()
+    region_bonus = 0
+    if region_up in {"DE", "DEU", "GERMANY", "DEUTSCHLAND"} and src in {"Destatis", "Eurostat"}:
+        region_bonus = 3
+    elif region_up in {"UK", "GBR", "UNITED KINGDOM", "BRITAIN"} and src == "ONS":
+        region_bonus = 3
+    elif region_up in {"US", "USA", "UNITED STATES"} and src == "FRED":
+        region_bonus = 3
+    elif region_up in {"EU", "EU27", "EURO AREA"} and src == "Eurostat":
+        region_bonus = 3
+
+    return overlap * 4 + domain_hits * 2 + region_bonus
+
+
+def _select_relevant_sources(claim: dict[str, Any]) -> set[str]:
+    """
+    Selects only the data sources that are genuinely relevant to the claim's
+    domain tokens and region, keeping default probes lean and targeted.
+    """
+    text = " ".join([
+        str(claim.get("question", "")),
+        str(claim.get("treatment", "")),
+        str(claim.get("outcome", "")),
+        str(claim.get("region", "")),
+        " ".join(str(x) for x in (claim.get("search_terms") or [])),
+    ])
+    toks = set(_extract_keywords(text))
+    reg = str(claim.get("region", "WLD")).strip().upper()
+
+    selected: set[str] = {"World Bank", "OWID"}
+    if toks & {"divorce", "marriage", "fertility", "birth", "births", "mortality", "death", "population", "demography", "eu", "europe", "european"}:
+        selected.add("Eurostat")
+    if reg in {"US", "USA", "UNITED STATES"} or bool(_get_fred_api_key()) or bool(toks & {"fed", "federal", "treasury", "cpi", "inflation", "yield", "interest", "payroll", "unemployment", "gdp"}):
+        selected.add("FRED")
+    if reg in {"DE", "DEU", "GERMANY", "DEUTSCHLAND"} or "destatis" in toks:
+        selected.add("Destatis")
+    if reg in {"UK", "GBR", "UNITED KINGDOM", "BRITAIN"} or "ons" in toks:
+        selected.add("ONS")
+    if toks & {"oecd", "productivity", "leading", "cycle"}:
+        selected.add("OECD")
+    if toks & {"imf", "weo", "debt", "fiscal", "deficit", "inflation"}:
+        selected.add("IMF")
+    if toks & {"who", "ilo", "health", "life", "expectancy", "mortality", "child", "infant", "wages"}:
+        selected.add("UN/WHO/ILO")
+    if toks & {"climate", "temperature", "weather", "heat", "warming", "rainfall", "precipitation", "drought", "environment"}:
+        selected.add("Open-Meteo")
+    return selected
+
+
+def _cached_fetch_for_binding(
+    source: str,
+    series_id: str,
+    region: str,
+) -> tuple[str, str, str, pd.Series] | None:
+    key = (
+        (source or "").strip().lower(),
+        (series_id or "").strip().lower(),
+        (region or "").strip().upper(),
+    )
+    now = time.monotonic()
+    hit = _SERIES_FETCH_CACHE.get(key)
+    if hit and (now - hit[0]) < _CACHE_TTL_SECONDS:
+        return hit[1]
+    res = _fetch_for_binding(source, series_id, region)
+    _SERIES_FETCH_CACHE[key] = (now, res)
+    return res
+
+
+def verify_accessible_catalog_candidates(
+    claim: dict[str, Any],
+    catalog_candidates: list[dict[str, str]],
+    max_checks: int = 10,
+    max_seconds: float = 4.5,
+) -> tuple[list[dict[str, str]], pd.DataFrame]:
+    """
+    Ranks candidates by relevance to the claim, then probes top candidates
+    concurrently using cached series fetches and a strict time budget.
+    """
+    region_str = str(claim.get("region", "WLD")).strip()
+    ranked = sorted(
+        catalog_candidates,
+        key=lambda c: _score_candidate_relevance(c, claim),
+        reverse=True,
+    )
+    selected = ranked[:max_checks]
+    skipped = ranked[max_checks:]
+
+    accessible: list[dict[str, str]] = []
+    audit_rows: list[dict[str, Any]] = []
+
+    if selected:
+        workers = min(4, len(selected))
+        with ThreadPoolExecutor(max_workers=workers) as pool:
+            future_map = {
+                pool.submit(
+                    _cached_fetch_for_binding,
+                    str(cand.get("source", "")),
+                    str(cand.get("id", "")),
+                    region_str,
+                ): cand
+                for cand in selected
+            }
+            for fut in as_completed(future_map, timeout=max_seconds):
+                cand = future_map[fut]
+                try:
+                    pack = fut.result(timeout=0.2)
+                except Exception:
+                    pack = None
+                if pack is not None:
+                    src_k, reg_u, src_lbl, s_val = pack
+                    enriched = {
+                        **cand,
+                        "accessible": True,
+                        "cohort_source": src_k,
+                        "cohort_region": reg_u,
+                        "source_label": src_lbl,
+                        "usable_obs": int(len(s_val)),
+                        "_series": s_val,
+                    }
+                    accessible.append(enriched)
+                    audit_rows.append({
+                        "Search Term": cand.get("query", ""),
+                        "Database": cand.get("source", ""),
+                        "Series / Dataset ID": cand.get("id", ""),
+                        "Catalog Indicator": cand.get("name", ""),
+                        "Access Check": "ACCESSIBLE",
+                        "Cohort / Region": f"{src_k} ({reg_u})",
+                        "Usable Obs": int(len(s_val)),
+                    })
+                else:
+                    audit_rows.append({
+                        "Search Term": cand.get("query", ""),
+                        "Database": cand.get("source", ""),
+                        "Series / Dataset ID": cand.get("id", ""),
+                        "Catalog Indicator": cand.get("name", ""),
+                        "Access Check": "UNAVAILABLE / INACCESSIBLE",
+                        "Cohort / Region": "—",
+                        "Usable Obs": 0,
+                    })
+
+    for cand in skipped:
+        audit_rows.append({
+            "Search Term": cand.get("query", ""),
+            "Database": cand.get("source", ""),
+            "Series / Dataset ID": cand.get("id", ""),
+            "Catalog Indicator": cand.get("name", ""),
+            "Access Check": "SKIPPED (Low relevance / Cap)",
+            "Cohort / Region": "—",
+            "Usable Obs": 0,
+        })
+
+    if not audit_rows:
+        audit_rows.append({
+            "Search Term": "None",
+            "Database": "None",
+            "Series / Dataset ID": "—",
+            "Catalog Indicator": "No candidate catalog series to verify",
+            "Access Check": "NO CANDIDATES",
+            "Cohort / Region": "—",
+            "Usable Obs": 0,
+        })
+
+    return accessible, pd.DataFrame(audit_rows)
+
+
 # ---------------------------------------------------------------------------
 # Step 3: Data-Grounded Variable & Role Selection (Claim + Discovered Catalog)
 # ---------------------------------------------------------------------------
 def select_grounded_variables(
     claim: dict[str, Any],
-    catalog_candidates: list[dict[str, str]],
+    accessible_candidates: list[dict[str, str]],
+    all_candidates: list[dict[str, str]] | None = None,
 ) -> tuple[list[dict[str, Any]], pd.DataFrame, bool]:
+    verified_pool = accessible_candidates if accessible_candidates else (all_candidates or [])
     catalog_summary = [
         {
             "source": c["source"],
             "id": c["id"],
             "name": c["name"],
+            "cohort": f"{c.get('cohort_source', c['source'])} ({c.get('cohort_region', claim.get('region', 'WLD'))})",
+            "usable_obs": c.get("usable_obs", 0),
             "matched_term": c.get("query", ""),
         }
-        for c in catalog_candidates[:18]
+        for c in verified_pool[:18]
     ]
+    claim["accessible_series_count"] = len(accessible_candidates)
 
     prompt = (
-        "Given the user's causal question and the real catalog series discovered across FRED, "
-        "Eurostat, World Bank, and OWID, select a causal variable set grounded in real catalog "
-        "series whenever relevant, while preserving the user's intended treatment and outcome.\n"
+        "Given the user's causal question and ONLY the data-verified, accessible catalog series "
+        "confirmed reachable across FRED, Eurostat, World Bank, OWID, and targeted national/international sources (such as Destatis), select a causal variable set "
+        "grounded in accessible series whenever possible, while preserving the user's intended treatment and outcome.\n"
         "Return strictly valid JSON with:\n"
         "- 'treatment_label': concise label for treatment\n"
         "- 'outcome_label': concise label for outcome\n"
-        "- 'confounders': list of 1 to 2 concise labels (prefer real catalog indicators if applicable)\n"
+        "- 'confounders': list of 1 to 2 concise labels (prefer verified accessible indicators if applicable)\n"
         "- 'mediators': list of 1 to 2 concise labels\n"
-        "- 'bindings': dict mapping any selected label to an object {'source': 'FRED'|'Eurostat'|'World Bank'|'OWID', 'id': '<series_or_dataset_id_or_slug>'} ONLY when it matches that concept\n"
+        "- 'bindings': dict mapping any selected label to an object {'source': 'FRED'|'Eurostat'|'World Bank'|'OWID'|'Destatis', 'id': '<series_or_dataset_id_or_slug>'} ONLY using series present in Verified Accessible Series\n"
         f"Question: {claim.get('question')}\n"
         f"Treatment: {claim.get('treatment')} | Outcome: {claim.get('outcome')} | Region: {claim.get('region')}\n"
-        f"Discovered Catalog Series: {json.dumps(catalog_summary)}"
+        f"Verified Accessible Series ({len(accessible_candidates)} confirmed): {json.dumps(catalog_summary)}"
     )
 
     llm_data, err = _call_gemini_json(prompt)
@@ -652,7 +1226,7 @@ def select_grounded_variables(
             return None
         best_score = 0
         best_item: dict[str, str] | None = None
-        for cand in catalog_candidates:
+        for cand in verified_pool:
             hay = f"{cand.get('name', '')} {cand.get('query', '')}".lower()
             score = sum(1 for t in toks if t in hay)
             if score > best_score:
@@ -740,7 +1314,7 @@ def _fetch_fred_series(series_id: str, start_date: str = "2000-01-01") -> pd.Ser
     sid = re.sub(r"[^A-Za-z0-9_]", "", series_id.upper())
     if not sid:
         return None
-    url = f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={sid}"
+    url = f"[https://fred.stlouisfed.org/graph/fredgraph.csv?id=](https://fred.stlouisfed.org/graph/fredgraph.csv?id=){sid}"
     try:
         r = requests.get(url, timeout=8)
         r.raise_for_status()
@@ -782,7 +1356,7 @@ def _fetch_eurostat_series_with_geo(
     for geo in _candidate_eurostat_geos(region):
         try:
             r = requests.get(
-                f"https://ec.europa.eu/eurostat/api/dissemination/statistics/1.0/data/{dataset_code}",
+                f"[https://ec.europa.eu/eurostat/api/dissemination/statistics/1.0/data/](https://ec.europa.eu/eurostat/api/dissemination/statistics/1.0/data/){dataset_code}",
                 params={"geo": geo, "sinceTimePeriod": "2000"},
                 timeout=10,
             )
@@ -839,7 +1413,7 @@ def _fetch_wb_series_with_country(
     for country in _candidate_wb_countries(region):
         try:
             r = requests.get(
-                f"https://api.worldbank.org/v2/country/{country}/indicator/{code}",
+                f"[https://api.worldbank.org/v2/country/](https://api.worldbank.org/v2/country/){country}/indicator/{code}",
                 params={"format": "json", "per_page": 100},
                 timeout=8,
             )
@@ -896,7 +1470,7 @@ def _fetch_owid_series_with_entity(
     clean_slug = re.sub(r"[^a-z0-9\-_]", "", slug.lower().strip())
     if not clean_slug:
         return None
-    url = f"https://ourworldindata.org/grapher/{clean_slug}.csv?v=1&csvType=full&useColumnShortNames=true"
+    url = f"[https://ourworldindata.org/grapher/](https://ourworldindata.org/grapher/){clean_slug}.csv?v=1&csvType=full&useColumnShortNames=true"
     try:
         r = requests.get(
             url,
@@ -962,6 +1536,42 @@ def _fetch_for_binding(
             ent_used, s = res
             return "OWID", ent_used, f"OWID ({series_id}, {ent_used})", s
         return None
+    if "destatis" in src:
+        res = _fetch_destatis_series(series_id)
+        if res is not None:
+            geo_used, s = res
+            return "Destatis", geo_used, f"Destatis ({series_id}, {geo_used})", s
+        return None
+    if "oecd" in src:
+        res = _fetch_oecd_series(series_id, region)
+        if res is not None:
+            reg_u, s = res
+            return "OECD", reg_u, f"OECD ({series_id}, {reg_u})", s
+        return None
+    if "imf" in src:
+        res = _fetch_imf_series(series_id, region)
+        if res is not None:
+            reg_u, s = res
+            return "IMF", reg_u, f"IMF ({series_id}, {reg_u})", s
+        return None
+    if "who" in src or "un/" in src or "ilo" in src:
+        res = _fetch_who_series(series_id, region)
+        if res is not None:
+            reg_u, s = res
+            return "UN/WHO/ILO", reg_u, f"WHO/UN/ILO ({series_id}, {reg_u})", s
+        return None
+    if "ons" in src:
+        res = _fetch_ons_series(series_id)
+        if res is not None:
+            reg_u, s = res
+            return "ONS", reg_u, f"ONS ({series_id}, {reg_u})", s
+        return None
+    if "open-meteo" in src or "climate" in src:
+        res = _fetch_open_meteo_climate(series_id, region)
+        if res is not None:
+            reg_u, s = res
+            return "Open-Meteo", reg_u, f"Open-Meteo ({series_id}, {reg_u})", s
+        return None
     return None
 
 
@@ -986,7 +1596,6 @@ def _proactive_same_cohort_candidates(
         if not toks:
             continue
 
-        # Score catalog candidates that match the established cohort_source
         scored: list[tuple[int, dict[str, str]]] = []
         for cand in catalog_candidates:
             if cand.get("source") != cohort_source:
@@ -998,7 +1607,7 @@ def _proactive_same_cohort_candidates(
         scored.sort(key=lambda x: x[0], reverse=True)
 
         for _, cand in scored[:2]:
-            pack = _fetch_for_binding(cand["source"], cand["id"], cohort_region)
+            pack = _cached_fetch_for_binding(cand["source"], cand["id"], cohort_region)
             if pack is not None:
                 src_k, reg_u, src_lbl, s_val = pack
                 if (src_k, reg_u) == (cohort_source, cohort_region):
@@ -1067,32 +1676,47 @@ def fetch_and_align_data(
     region_str = str(claim.get("region", "WLD")).strip()
     fetched_map: dict[str, tuple[str, str, str, pd.Series]] = {}
 
+    pre_probed: dict[tuple[str, str], tuple[str, str, str, pd.Series]] = {}
+    for cand in catalog_candidates:
+        if "_series" in cand and cand.get("cohort_source") and cand.get("cohort_region"):
+            pre_probed[(str(cand.get("source", "")), str(cand.get("id", "")))] = (
+                str(cand["cohort_source"]),
+                str(cand["cohort_region"]),
+                str(cand.get("source_label") or f"{cand['cohort_source']} ({cand['id']})"),
+                cand["_series"],
+            )
+
     for spec in node_specs:
         lbl = spec["label"]
         binding = spec.get("binding")
         pack: tuple[str, str, str, pd.Series] | None = None
 
         if isinstance(binding, dict) and binding.get("source") and binding.get("id"):
-            pack = _fetch_for_binding(str(binding["source"]), str(binding["id"]), region_str)
+            b_key = (str(binding["source"]), str(binding["id"]))
+            pack = pre_probed.get(b_key) or _cached_fetch_for_binding(str(binding["source"]), str(binding["id"]), region_str)
 
         if pack is None:
             toks = set(_extract_keywords(lbl))
-            for cand in catalog_candidates:
+            ranked_cands = sorted(
+                catalog_candidates,
+                key=lambda c: _score_candidate_relevance(c, claim),
+                reverse=True,
+            )
+            for cand in ranked_cands[:6]:
                 hay = f"{cand.get('name', '')} {cand.get('query', '')}".lower()
                 if any(t in hay for t in toks):
-                    pack = _fetch_for_binding(cand["source"], cand["id"], region_str)
+                    c_key = (str(cand.get("source", "")), str(cand.get("id", "")))
+                    pack = pre_probed.get(c_key) or _cached_fetch_for_binding(cand["source"], cand["id"], region_str)
                     if pack is not None:
                         break
 
         if pack is not None:
             fetched_map[spec["id"]] = pack
 
-    # Lock onto a single consistent (database, region) cohort first
     accepted_series, cohort_src, cohort_reg, excluded_notes = _enforce_single_cohort(
         node_specs, fetched_map, region_str
     )
 
-    # Proactive connector pass: only for still-missing specs, and strictly inside the same cohort
     missing_specs = [s for s in node_specs if s["id"] not in accepted_series]
     if missing_specs and cohort_src != "None":
         proactive_hits = _proactive_same_cohort_candidates(
@@ -1627,15 +2251,24 @@ def run_full_causal_workflow(
     log(1, "Step 1/9 — Parsing claim, treatment, outcome, region, and search terms...")
     claim, llm_parse_used = parse_claim(question)
 
-    log(2, "Step 2/9 — Searching FRED, Eurostat, World Bank, and OWID catalogs for real series...")
-    catalog_candidates, catalog_df = discover_catalog_candidates(claim)
+    log(2, "Step 2/9 — Searching FRED, Eurostat, World Bank, and OWID catalogs & verifying data access...")
+    catalog_candidates, raw_catalog_df = discover_catalog_candidates(claim)
+    accessible_candidates, access_audit_df = verify_accessible_catalog_candidates(claim, catalog_candidates)
+    catalog_df = pd.merge(
+        raw_catalog_df,
+        access_audit_df[["Database", "Series / Dataset ID", "Access Check", "Cohort / Region", "Usable Obs"]].drop_duplicates(subset=["Database", "Series / Dataset ID"]),
+        on=["Database", "Series / Dataset ID"],
+        how="left",
+    )
 
-    log(3, "Step 3/9 — Selecting variables and roles grounded in discovered catalog series...")
-    node_specs, indicators_df, llm_var_used = select_grounded_variables(claim, catalog_candidates)
+    log(3, "Step 3/9 — Selecting variables and roles grounded in verified-accessible series...")
+    node_specs, indicators_df, llm_var_used = select_grounded_variables(
+        claim, accessible_candidates, all_candidates=catalog_candidates
+    )
 
     log(4, "Step 4/9 — Locking single cohort, probing same-cohort gaps, and flagging synthetic series...")
     _, ts_df, prov_df, data_note, scope_summary = fetch_and_align_data(
-        claim, node_specs, catalog_candidates
+        claim, node_specs, accessible_candidates or catalog_candidates
     )
 
     log(5, "Step 5/9 — Running alignment diagnostics (persistence and lag-1 correlation)...")
