@@ -123,6 +123,26 @@ def _redact_secret(text: str, api_key: str) -> str:
     return cleaned
 
 
+_BLOCKED_OR_LEGACY_GEMINI_SUBSTRINGS: tuple[str, ...] = (
+    "2.5",
+    "1.5",
+    "1.0",
+    "vision",
+    "embedding",
+    "imagen",
+    "veo",
+    "lyria",
+    "aqa",
+)
+
+
+def _is_supported_gemini_model_name(name: str) -> bool:
+    low = name.strip().lower()
+    if not low or "gemini" not in low:
+        return False
+    return not any(bad in low for bad in _BLOCKED_OR_LEGACY_GEMINI_SUBSTRINGS)
+
+
 def _discover_gemini_models(api_key: str) -> list[str]:
     try:
         r = requests.get(
@@ -135,7 +155,7 @@ def _discover_gemini_models(api_key: str) -> list[str]:
         for m in models:
             methods = m.get("supportedGenerationMethods", [])
             name = str(m.get("name", "")).removeprefix("models/")
-            if "generateContent" in methods and "gemini" in name.lower():
+            if "generateContent" in methods and _is_supported_gemini_model_name(name):
                 usable.append(name)
         preferred = [
             n for n in usable if "flash" in n.lower() or "hydrogen" in n.lower() or "neon" in n.lower()
@@ -157,13 +177,13 @@ def _get_gemini_models(api_key: str = "") -> list[str]:
             "gemini-4-neon",
             "gemini-3.5-flash-lite",
         ]
-        if m.strip()
+        if m.strip() and _is_supported_gemini_model_name(m.strip())
     ]
     if api_key:
         candidates.extend(_discover_gemini_models(api_key))
     seen: list[str] = []
     for m in candidates:
-        if m not in seen:
+        if m not in seen and _is_supported_gemini_model_name(m):
             seen.append(m)
     return seen
 
@@ -948,6 +968,7 @@ def _proactive_same_cohort_candidates(
         if not toks:
             continue
 
+        # Score catalog candidates that match the established cohort_source
         scored: list[tuple[int, dict[str, str]]] = []
         for cand in catalog_candidates:
             if cand.get("source") != cohort_source:
@@ -1634,4 +1655,3 @@ def run_full_causal_workflow(
         data_source_note=data_note,
         llm_used=llm_parse_used or llm_var_used or llm_sum_used,
     )
-```[cite: 11]
