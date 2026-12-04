@@ -1,1 +1,9 @@
-
+services:
+  causacheck:
+    build: .
+    container_name: causacheck
+    ports:
+      - "8501:8501"
+    environment:
+      - OPENAI_API_KEY=${OPENAI_API_KEY:-}
+    restart: unless-stopped
