@@ -225,17 +225,35 @@ def _call_gemini(prompt: str, json_mode: bool = False) -> tuple[str | None, str 
     return None, last_error or "Unknown Gemini error"
 
 
+def _extract_json_object(raw: str) -> dict[str, Any] | None:
+    text = raw.strip()
+    if text.startswith("```"):
+        text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.I)
+        text = re.sub(r"\s*```$", "", text)
+    start = text.find("{")
+    end = text.rfind("}")
+    if start != -1 and end != -1 and end > start:
+        text = text[start : end + 1]
+    cleaned = re.sub(r",\s*([}\]])", r"\1", text)
+    for candidate in (text, cleaned):
+        try:
+            parsed = json.loads(candidate)
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            continue
+    return None
+
+
 def _call_gemini_json(prompt: str) -> tuple[dict[str, Any] | None, str | None]:
     raw, err = _call_gemini(prompt, json_mode=True)
     if not raw:
         return None, err
-    try:
-        parsed = json.loads(raw)
-        if isinstance(parsed, dict):
-            return parsed, None
-        return None, "Gemini JSON root is not an object"
-    except Exception as exc:
-        return None, f"JSON parse error: {exc}"
+    parsed = _extract_json_object(raw)
+    if parsed is not None:
+        return parsed, None
+    preview = re.sub(r"\s+", " ", raw)[:120]
+    return None, f"JSON parse error on response: {preview}"
 
 
 def _call_gemini_text(prompt: str) -> tuple[str | None, str | None]:
@@ -354,7 +372,7 @@ def _load_world_bank_indicators() -> list[tuple[str, str]]:
         return _WB_INDICATOR_CACHE
     try:
         r = requests.get(
-            "https://api.worldbank.org/v2/indicator",
+            "[https://api.worldbank.org/v2/indicator](https://api.worldbank.org/v2/indicator)",
             params={"format": "json", "per_page": 10000},
             timeout=5,
         )
@@ -423,7 +441,7 @@ def _search_fred_catalog(query: str, limit: int = 4) -> list[dict[str, str]]:
     if fred_key:
         try:
             r = requests.get(
-                "https://api.stlouisfed.org/fred/series/search",
+                "[https://api.stlouisfed.org/fred/series/search](https://api.stlouisfed.org/fred/series/search)",
                 params={"search_text": cleaned, "api_key": fred_key, "file_type": "json", "limit": limit},
                 timeout=4,
             )
@@ -438,7 +456,7 @@ def _search_fred_catalog(query: str, limit: int = 4) -> list[dict[str, str]]:
     if not found:
         try:
             r = requests.get(
-                "https://fred.stlouisfed.org/tags/series",
+                "[https://fred.stlouisfed.org/tags/series](https://fred.stlouisfed.org/tags/series)",
                 params={"t": cleaned},
                 timeout=3.5,
                 headers={"User-Agent": "Mozilla/5.0"},
@@ -722,7 +740,7 @@ def _fetch_fred_series(series_id: str, start_date: str = "2000-01-01") -> pd.Ser
     sid = re.sub(r"[^A-Za-z0-9_]", "", series_id.upper())
     if not sid:
         return None
-    url = f"https://fred.stlouisfed.org/graph/fredgraph.csv?id={sid}"
+    url = f"[https://fred.stlouisfed.org/graph/fredgraph.csv?id=](https://fred.stlouisfed.org/graph/fredgraph.csv?id=){sid}"
     try:
         r = requests.get(url, timeout=8)
         r.raise_for_status()
@@ -764,7 +782,7 @@ def _fetch_eurostat_series_with_geo(
     for geo in _candidate_eurostat_geos(region):
         try:
             r = requests.get(
-                f"https://ec.europa.eu/eurostat/api/dissemination/statistics/1.0/data/{dataset_code}",
+                f"[https://ec.europa.eu/eurostat/api/dissemination/statistics/1.0/data/](https://ec.europa.eu/eurostat/api/dissemination/statistics/1.0/data/){dataset_code}",
                 params={"geo": geo, "sinceTimePeriod": "2000"},
                 timeout=10,
             )
@@ -821,7 +839,7 @@ def _fetch_wb_series_with_country(
     for country in _candidate_wb_countries(region):
         try:
             r = requests.get(
-                f"https://api.worldbank.org/v2/country/{country}/indicator/{code}",
+                f"[https://api.worldbank.org/v2/country/](https://api.worldbank.org/v2/country/){country}/indicator/{code}",
                 params={"format": "json", "per_page": 100},
                 timeout=8,
             )
@@ -878,7 +896,7 @@ def _fetch_owid_series_with_entity(
     clean_slug = re.sub(r"[^a-z0-9\-_]", "", slug.lower().strip())
     if not clean_slug:
         return None
-    url = f"https://ourworldindata.org/grapher/{clean_slug}.csv?v=1&csvType=full&useColumnShortNames=true"
+    url = f"[https://ourworldindata.org/grapher/](https://ourworldindata.org/grapher/){clean_slug}.csv?v=1&csvType=full&useColumnShortNames=true"
     try:
         r = requests.get(
             url,
@@ -968,7 +986,6 @@ def _proactive_same_cohort_candidates(
         if not toks:
             continue
 
-        # Score catalog candidates that match the established cohort_source
         scored: list[tuple[int, dict[str, str]]] = []
         for cand in catalog_candidates:
             if cand.get("source") != cohort_source:
@@ -1069,12 +1086,10 @@ def fetch_and_align_data(
         if pack is not None:
             fetched_map[spec["id"]] = pack
 
-    # Lock onto a single consistent (database, region) cohort first
     accepted_series, cohort_src, cohort_reg, excluded_notes = _enforce_single_cohort(
         node_specs, fetched_map, region_str
     )
 
-    # Proactive connector pass: only for still-missing specs, and strictly inside the same cohort
     missing_specs = [s for s in node_specs if s["id"] not in accepted_series]
     if missing_specs and cohort_src != "None":
         proactive_hits = _proactive_same_cohort_candidates(
@@ -1620,38 +1635,4 @@ def run_full_causal_workflow(
         claim, node_specs, catalog_candidates
     )
 
-    log(5, "Step 5/9 — Running alignment diagnostics (persistence and lag-1 correlation)...")
-    diagnostics_df = compute_alignment_diagnostics(ts_df, node_specs)
-
-    log(6, "Step 6/9 — Constructing causal DAG and validating acyclicity...")
-    edges, dot_graph = build_causal_graph(node_specs)
-
-    log(7, "Step 7/9 — Training Temporal Causal GNN across all graph nodes...")
-    log(8, "Step 8/9 — Computing XAI attribution, edge ablation, and provenance sensitivity...")
-    metrics, attr_df, edge_xai_df, sensitivity_df = train_gnn_and_explain(ts_df, node_specs, edges)
-
-    log(9, "Step 9/9 — Synthesizing scope-bounded verdict, provenance note, and causal caveats...")
-    summary, llm_sum_used = synthesize_explanation(
-        claim, node_specs, attr_df, edge_xai_df, sensitivity_df, scope_summary, metrics, data_note
-    )
-
-    return WorkflowResult(
-        claim=claim,
-        catalog_df=catalog_df,
-        indicators=indicators_df,
-        timeseries=ts_df,
-        provenance_df=prov_df,
-        diagnostics_df=diagnostics_df,
-        dot_graph=dot_graph,
-        step_graph_dot=build_pipeline_stepper_dot(active_step=9),
-        graph_edges=edges,
-        node_names=[n["id"] for n in node_specs],
-        metrics=metrics,
-        shap_df=attr_df,
-        edge_xai_df=edge_xai_df,
-        sensitivity_df=sensitivity_df,
-        scope_summary=scope_summary,
-        summary=summary,
-        data_source_note=data_note,
-        llm_used=llm_parse_used or llm_var_used or llm_sum_used,
-    )
+    log(5, "Step 5/9 — Running alignment diagnostics (persistence and lag-1 correlation)
