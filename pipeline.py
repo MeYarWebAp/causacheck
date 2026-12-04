@@ -104,7 +104,7 @@ def _get_gemini_model(default: str = "gemini-4-hydrogen") -> str:
 def _call_gemini_json(
     prompt: str,
     model: str | None = None,
-    max_output_tokens: int = 4096,
+    max_output_tokens: int = 8192,
 ) -> tuple[dict[str, Any] | None, bool]:
     api_key = _get_gemini_api_key()
     if not api_key:
@@ -140,7 +140,7 @@ def _call_gemini_json(
 def _call_gemini_text(
     prompt: str,
     model: str | None = None,
-    max_output_tokens: int = 2048,
+    max_output_tokens: int = 4096,
 ) -> tuple[str | None, bool]:
     api_key = _get_gemini_api_key()
     if not api_key:
@@ -512,11 +512,16 @@ Respond strictly as JSON:
         label_to_id[clean_lbl.lower()] = node_id
         return node_id
 
+    # Register confirmed influencing & depending variables first so LLM edges can match them
+    add_domain_node(inf_var, "Treatment", "Confirmed influencing variable", "Influencing")
+    add_domain_node(dep_var, "Outcome", "Confirmed depending variable", "Depending")
+
     raw_edges: list[dict[str, Any]] = []
     extra_terms: list[str] = []
 
     if ok and isinstance(llm_data, dict):
         vars_raw = llm_data.get("variables")
+        added_extra = 0
         if isinstance(vars_raw, list) and vars_raw:
             for idx, item in enumerate(vars_raw[:6]):
                 if not isinstance(item, dict):
@@ -529,9 +534,10 @@ Respond strictly as JSON:
                     else f"Domain pathway linking {inf_var} and {dep_var}"
                 )
                 rel = str(item.get("relation") or default_rel).strip()
-                add_domain_node(item.get("label", ""), role, rel, f"{role}_{idx + 1}")
+                if add_domain_node(item.get("label", ""), role, rel, f"{role}_{idx + 1}"):
+                    added_extra += 1
 
-            if domain_vars:
+            if added_extra > 0:
                 llm_used = True
 
         if isinstance(llm_data.get("edges"), list):
@@ -540,9 +546,6 @@ Respond strictly as JSON:
             extra_terms = [
                 str(t).strip() for t in llm_data["extra_search_terms"] if str(t).strip()
             ][:6]
-
-    add_domain_node(inf_var, "Treatment", "Confirmed influencing variable", "Influencing")
-    add_domain_node(dep_var, "Outcome", "Confirmed depending variable", "Depending")
 
     if not any(v["role"] == "Confounder" for v in domain_vars):
         add_domain_node(
