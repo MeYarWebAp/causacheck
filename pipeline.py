@@ -79,13 +79,20 @@ class WorkflowResult:
 
 
 # ---------------------------------------------------------------------------
-# Gemini Client & Text Helpers
+# Gemini Client, Caches & Text Helpers
 # ---------------------------------------------------------------------------
 _LAST_LLM_ERROR: str | None = None
+_CLAIM_CACHE: dict[str, tuple[dict[str, Any], bool]] = {}
+_DOMAIN_CACHE: dict[tuple[str, str, str, str], DomainExpansionReport] = {}
 
 
 def get_last_llm_error() -> str | None:
     return _LAST_LLM_ERROR
+
+
+def clear_llm_caches() -> None:
+    _CLAIM_CACHE.clear()
+    _DOMAIN_CACHE.clear()
 
 
 def _get_secret_or_env(name: str) -> str | None:
@@ -108,6 +115,49 @@ def _get_gemini_model(default: str = "gemini-4-hydrogen") -> str:
     return _get_secret_or_env("GEMINI_MODEL") or default
 
 
+def _get_gemini_fallback_model() -> str | None:
+    fb = _get_secret_or_env("GEMINI_FALLBACK_MODEL")
+    primary = _get_gemini_model()
+    if fb and fb != primary:
+        return fb
+    return None
+
+
+def _is_quota_error(exc: Exception) -> bool:
+    msg = str(exc)
+    return "429" in msg or "RESOURCE_EXHAUSTED" in msg or "quota" in msg.lower()
+
+
+def _invoke_gemini_json_once(
+    prompt: str,
+    model_name: str,
+    api_key: str,
+    max_output_tokens: int,
+) -> tuple[dict[str, Any] | None, str | None]:
+    from google import genai
+    from google.genai import types
+
+    client = genai.Client(api_key=api_key)
+    response = client.models.generate_content(
+        model=model_name,
+        contents=prompt,
+        config=types.GenerateContentConfig(
+            response_mime_type="application/json",
+            max_output_tokens=max_output_tokens,
+        ),
+    )
+    raw = (getattr(response, "text", None) or "").strip()
+    if not raw:
+        return None, f"Empty response text from model '{model_name}'."
+    cleaned = re.sub(
+        r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.IGNORECASE | re.DOTALL
+    ).strip()
+    parsed = json.loads(cleaned)
+    if not isinstance(parsed, dict):
+        return None, f"Parsed JSON from '{model_name}' was not a dict."
+    return parsed, None
+
+
 def _call_gemini_json(
     prompt: str,
     model: str | None = None,
@@ -118,37 +168,37 @@ def _call_gemini_json(
 
     api_key = _get_gemini_api_key()
     if not api_key:
-        _LAST_LLM_ERROR = "No GEMINI_API_KEY or GOOGLE_API_KEY found in Streamlit secrets or environment."
+        _LAST_LLM_ERROR = (
+            "No GEMINI_API_KEY or GOOGLE_API_KEY found in Streamlit secrets or environment."
+        )
         return None, False
 
-    resolved_model = (model or "").strip() or _get_gemini_model()
+    primary_model = (model or "").strip() or _get_gemini_model()
     try:
-        from google import genai
-        from google.genai import types
-
-        client = genai.Client(api_key=api_key)
-        response = client.models.generate_content(
-            model=resolved_model,
-            contents=prompt,
-            config=types.GenerateContentConfig(
-                response_mime_type="application/json",
-                max_output_tokens=max_output_tokens,
-            ),
-        )
-        raw = (getattr(response, "text", None) or "").strip()
-        if not raw:
-            _LAST_LLM_ERROR = f"Empty response text from model '{resolved_model}'."
-            return None, False
-        cleaned = re.sub(
-            r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.IGNORECASE | re.DOTALL
-        ).strip()
-        parsed = json.loads(cleaned)
-        if isinstance(parsed, dict):
+        parsed, err = _invoke_gemini_json_once(prompt, primary_model, api_key, max_output_tokens)
+        if parsed is not None:
             return parsed, True
-        _LAST_LLM_ERROR = f"Parsed JSON from '{resolved_model}' was not a dict."
+        _LAST_LLM_ERROR = err
         return None, False
     except Exception as exc:
-        _LAST_LLM_ERROR = f"{type(exc).__name__}: {exc}"
+        primary_err = f"{type(exc).__name__}: {exc}"
+        fallback_model = _get_gemini_fallback_model()
+        if _is_quota_error(exc) and fallback_model:
+            try:
+                parsed, fb_err = _invoke_gemini_json_once(
+                    prompt, fallback_model, api_key, max_output_tokens
+                )
+                if parsed is not None:
+                    return parsed, True
+                _LAST_LLM_ERROR = f"Primary ({primary_model}) hit quota; fallback ({fallback_model}) failed: {fb_err}"
+                return None, False
+            except Exception as fb_exc:
+                _LAST_LLM_ERROR = (
+                    f"Primary ({primary_model}) hit quota; fallback ({fallback_model}) raised "
+                    f"{type(fb_exc).__name__}: {fb_exc}"
+                )
+                return None, False
+        _LAST_LLM_ERROR = primary_err
         return None, False
 
 
@@ -162,7 +212,9 @@ def _call_gemini_text(
 
     api_key = _get_gemini_api_key()
     if not api_key:
-        _LAST_LLM_ERROR = "No GEMINI_API_KEY or GOOGLE_API_KEY found in Streamlit secrets or environment."
+        _LAST_LLM_ERROR = (
+            "No GEMINI_API_KEY or GOOGLE_API_KEY found in Streamlit secrets or environment."
+        )
         return None, False
 
     resolved_model = (model or "").strip() or _get_gemini_model()
@@ -271,6 +323,11 @@ def _heuristic_claim_from_question(question: str) -> dict[str, Any]:
 # Step 1: Variable Extraction
 # ---------------------------------------------------------------------------
 def parse_claim(question: str) -> tuple[dict[str, Any], bool]:
+    cache_key = re.sub(r"\s+", " ", question.strip().lower())
+    if cache_key in _CLAIM_CACHE:
+        cached_claim, cached_llm = _CLAIM_CACHE[cache_key]
+        return dict(cached_claim), cached_llm
+
     fallback = _heuristic_claim_from_question(question)
 
     prompt = f"""Extract the causal influencing variable and depending variable from the user's question as complete, clear noun phrases.
@@ -311,19 +368,19 @@ Respond strictly as JSON with keys:
         else:
             terms = fallback["search_terms"]
 
-        return (
-            {
-                "treatment": inf_var,
-                "outcome": dep_var,
-                "influencing_variable": inf_var,
-                "depending_variable": dep_var,
-                "region": region,
-                "horizon": horizon,
-                "search_terms": list(dict.fromkeys(terms))[:6],
-            },
-            True,
-        )
+        result = {
+            "treatment": inf_var,
+            "outcome": dep_var,
+            "influencing_variable": inf_var,
+            "depending_variable": dep_var,
+            "region": region,
+            "horizon": horizon,
+            "search_terms": list(dict.fromkeys(terms))[:6],
+        }
+        _CLAIM_CACHE[cache_key] = (dict(result), True)
+        return result, True
 
+    _CLAIM_CACHE[cache_key] = (dict(fallback), False)
     return fallback, False
 
 
@@ -479,14 +536,22 @@ def expand_domain_variables(
         confirmed_depending if confirmed_depending is not None else extraction.depending_variable,
         extraction.depending_variable,
     )
+    region = str(extraction.claim.get("region") or "WLD").strip()
+
+    domain_cache_key = (
+        re.sub(r"\s+", " ", extraction.question.strip().lower()),
+        inf_var.lower(),
+        dep_var.lower(),
+        region.lower(),
+    )
+    if domain_cache_key in _DOMAIN_CACHE:
+        return _DOMAIN_CACHE[domain_cache_key]
 
     claim = dict(extraction.claim)
     claim["influencing_variable"] = inf_var
     claim["depending_variable"] = dep_var
     claim["treatment"] = inf_var
     claim["outcome"] = dep_var
-
-    region = str(claim.get("region") or "WLD").strip()
 
     prompt = f"""You are a domain-knowledge causal graph specialist.
 Given a confirmed influencing variable (cause/treatment) and a confirmed depending variable (effect/outcome), identify domain-relevant variables and directed causal relationships grounded in established domain expertise.
@@ -619,7 +684,7 @@ Respond strictly as JSON:
         "edges": [{"from": u, "to": v, "relation": r} for u, v, r in domain_edges],
     }
 
-    return DomainExpansionReport(
+    report = DomainExpansionReport(
         question=extraction.question,
         claim=claim,
         influencing_variable=inf_var,
@@ -629,6 +694,9 @@ Respond strictly as JSON:
         domain_dag_dot=domain_dot,
         llm_used=llm_used,
     )
+    if llm_used:
+        _DOMAIN_CACHE[domain_cache_key] = report
+    return report
 
 
 # ---------------------------------------------------------------------------
