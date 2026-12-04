@@ -8,7 +8,7 @@ import streamlit as st
 
 
 def _load_pipeline_module():
-    for candidate in ("pipeline-v13-clean.py", "pipeline.py", "pipeline-v13.py"):
+    for candidate in ("pipeline.py", "pipeline-v13-clean.py", "pipeline-v13.py"):
         p = Path(__file__).resolve().with_name(candidate)
         if p.exists():
             module_name = "causacheck_pipeline"
@@ -19,6 +19,7 @@ def _load_pipeline_module():
                 spec.loader.exec_module(mod)
                 return mod
     import pipeline as mod  # type: ignore[no-redef]
+
     return mod
 
 
@@ -54,7 +55,7 @@ for key, default in {
 
 question = st.text_input(
     "Enter your causal question",
-    placeholder="e.g., Does late marriage lead to increasing divorce rates?",
+    placeholder="e.g., Does more family members lead to higher incomes?",
 )
 
 if st.button("1. Extract Influencing & Depending Variables", type="primary"):
@@ -67,63 +68,121 @@ if st.button("1. Extract Influencing & Depending Variables", type="primary"):
     st.session_state.workflow_result = None
     st.session_state.active_question = question.strip()
 
-stepper = st.empty()
-stepper.graphviz_chart(build_pipeline_stepper_dot(active_step=1))
+current_step = 1
+if st.session_state.workflow_result is not None:
+    current_step = 9
+elif st.session_state.availability_report is not None:
+    current_step = 4
+elif st.session_state.domain_report is not None:
+    current_step = 2
+elif st.session_state.extraction_report is not None:
+    current_step = 1
 
+stepper = st.empty()
+stepper.graphviz_chart(build_pipeline_stepper_dot(active_step=current_step))
+
+# ---------------------------------------------------------------------------
+# Step 1: Confirm Extracted Variables
+# ---------------------------------------------------------------------------
 ext = st.session_state.extraction_report
 if ext is not None and st.session_state.domain_report is None:
     st.divider()
     st.subheader("Step 1 — Confirm Your Extracted Variables")
+    st.caption(
+        f"Extraction source: {'LLM' if ext.llm_used else 'Fallback rule parser'} | "
+        f"Region: `{ext.region}` | Horizon: `{ext.horizon}`"
+    )
     st.write(
-        "Please confirm whether we have truly understood your "
-        "**influencing variable** and **depending variable**:"
+        "Please confirm whether we have accurately identified your "
+        "**influencing variable** and **depending variable** (you can edit either field before continuing):"
     )
     col_a, col_b = st.columns(2)
     inf_input = col_a.text_input(
-        "Influencing Variable (Cause / Treatment)", value=ext.influencing_variable
+        "Influencing Variable (Cause / Treatment)",
+        value=ext.influencing_variable,
+        key="step1_inf_input",
     )
     dep_input = col_b.text_input(
-        "Depending Variable (Effect / Outcome)", value=ext.depending_variable
+        "Depending Variable (Effect / Outcome)",
+        value=ext.depending_variable,
+        key="step1_dep_input",
     )
     if st.button("Yes, Confirmed — Find Domain Variables & Draw Domain DAG", type="primary"):
-        st.session_state.domain_report = expand_domain_variables(
-            ext,
-            confirmed_influencing=inf_input,
-            confirmed_depending=dep_input,
-        )
-        st.session_state.availability_report = None
-        st.session_state.workflow_result = None
+        with st.spinner("Expanding domain variables and building domain DAG..."):
+            st.session_state.domain_report = expand_domain_variables(
+                ext,
+                confirmed_influencing=inf_input,
+                confirmed_depending=dep_input,
+            )
+            st.session_state.availability_report = None
+            st.session_state.workflow_result = None
         st.rerun()
 
+# ---------------------------------------------------------------------------
+# Step 2: Domain Knowledge Expansion & Domain DAG
+# ---------------------------------------------------------------------------
 dom = st.session_state.domain_report
 if dom is not None and st.session_state.availability_report is None:
     st.divider()
     st.subheader("Step 2 — Domain Knowledge Expansion & Domain DAG")
+    st.caption(
+        f"Domain expansion source: {'LLM Domain Knowledge' if dom.llm_used else 'Fallback domain heuristic'}"
+    )
     st.write(
         f"**Confirmed Influencing Variable:** {dom.influencing_variable} | "
         f"**Confirmed Depending Variable:** {dom.depending_variable}"
     )
+
+    if dom.domain_variables:
+        st.markdown("**Domain Variables Identified for This Relationship:**")
+        st.dataframe(
+            [
+                {
+                    "Variable": v.get("label", ""),
+                    "Role": v.get("role", ""),
+                    "Domain Relationship": v.get("relation", ""),
+                }
+                for v in dom.domain_variables
+            ],
+            use_container_width=True,
+            hide_index=True,
+        )
+
+    st.markdown("**Domain Knowledge DAG:**")
     st.graphviz_chart(dom.domain_dag_dot)
-    if st.button("Check Metadata Proxies & Available Data for This DAG", type="primary"):
-        prog = st.progress(0.25)
-        status = st.status("Searching data sources & matching metadata proxies...", expanded=True)
 
-        def _on_proxy_prog(step_num: int, msg: str) -> None:
-            prog.progress(min(max(step_num / 9.0, 0.0), 1.0))
-            status.write(msg)
+    col_back, col_next = st.columns([1, 3])
+    with col_back:
+        if st.button("Back to Step 1"):
+            st.session_state.domain_report = None
+            st.session_state.availability_report = None
+            st.session_state.workflow_result = None
+            st.rerun()
+    with col_next:
+        if st.button("Check Metadata Proxies & Available Data for This DAG", type="primary"):
+            prog = st.progress(0.25)
+            status = st.status("Searching data sources & matching metadata proxies...", expanded=True)
 
-        avail = discover_proxies_and_available_dag(dom, progress_cb=_on_proxy_prog)
-        st.session_state.availability_report = avail
-        status.update(label="Data & proxy check complete", state="complete", expanded=False)
-        st.rerun()
+            def _on_proxy_prog(step_num: int, msg: str) -> None:
+                prog.progress(min(max(step_num / 9.0, 0.0), 1.0))
+                status.write(msg)
 
+            avail = discover_proxies_and_available_dag(dom, progress_cb=_on_proxy_prog)
+            st.session_state.availability_report = avail
+            status.update(label="Data & proxy check complete", state="complete", expanded=False)
+            st.rerun()
+
+# ---------------------------------------------------------------------------
+# Step 3/4: Proxy Availability & Available-Data DAG Confirmation
+# ---------------------------------------------------------------------------
 avail = st.session_state.availability_report
 if avail is not None and st.session_state.workflow_result is None:
     st.divider()
     st.markdown(avail.announcement_text)
 
-    st.subheader("Metadata Proxy Matching per Domain DAG Variable")
-    st.dataframe(avail.proxy_mapping_df, use_container_width=True)
+    if not avail.proxy_mapping_df.empty:
+        st.subheader("Metadata Proxy Matching per Domain DAG Variable")
+        st.dataframe(avail.proxy_mapping_df, use_container_width=True)
 
     st.subheader("Available-Data DAG (Limited Only to Variables With Available Data)")
     st.graphviz_chart(avail.available_dag_dot)
@@ -157,6 +216,9 @@ if avail is not None and st.session_state.workflow_result is None:
         )
         st.rerun()
 
+# ---------------------------------------------------------------------------
+# Step 5-9: Final Results
+# ---------------------------------------------------------------------------
 res = st.session_state.workflow_result
 if isinstance(res, WorkflowResult):
     stepper.graphviz_chart(build_pipeline_stepper_dot(active_step=9))
@@ -170,7 +232,8 @@ if isinstance(res, WorkflowResult):
     col1, col2 = st.columns(2)
     with col1:
         st.subheader("SHAP / Feature Importance")
-        st.bar_chart(res.shap_df["Attribution Score"])
+        if not res.shap_df.empty and "Attribution Score" in res.shap_df.columns:
+            st.bar_chart(res.shap_df["Attribution Score"])
         st.dataframe(res.shap_df, use_container_width=True)
     with col2:
         st.subheader("Graph Explainer / Pathway Importance")
