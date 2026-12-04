@@ -58,18 +58,102 @@ def _get_secret_or_env(key: str, default: str = "") -> str:
     return default
 
 
-def _get_openai_api_key() -> str:
-    return _get_secret_or_env("OPENAI_API_KEY", "")
+def _get_gemini_api_key() -> str:
+    return (
+        _get_secret_or_env("GEMINI_API_KEY", "")
+        or _get_secret_or_env("GOOGLE_API_KEY", "")
+    )
 
 
-def _get_openai_models() -> list[str]:
-    configured = _get_secret_or_env("OPENAI_MODEL", "")
-    candidates = [m.strip() for m in [configured, "gpt-4.1-mini", "gpt-4o-mini"] if m.strip()]
+def _get_gemini_models() -> list[str]:
+    configured = _get_secret_or_env("GEMINI_MODEL", "")
+    candidates = [
+        m.strip()
+        for m in [configured, "gemini-2.5-flash", "gemini-2.0-flash"]
+        if m.strip()
+    ]
     seen: list[str] = []
     for m in candidates:
         if m not in seen:
             seen.append(m)
     return seen
+
+
+def _call_gemini_json(prompt: str) -> tuple[dict[str, Any] | None, str | None]:
+    api_key = _get_gemini_api_key()
+    if not api_key:
+        return None, "GEMINI_API_KEY not found in environment or Streamlit secrets."
+
+    last_error: str | None = None
+    for model_name in _get_gemini_models():
+        try:
+            url = (
+                f"https://generativelanguage.googleapis.com/v1beta/models/"
+                f"{model_name}:generateContent?key={api_key}"
+            )
+            payload = {
+                "contents": [{"parts": [{"text": prompt}]}],
+                "generationConfig": {
+                    "temperature": 0.1,
+                    "responseMimeType": "application/json",
+                },
+            }
+            r = requests.post(url, json=payload, timeout=20)
+            r.raise_for_status()
+            data = r.json()
+            text = (
+                data.get("candidates", [{}])[0]
+                .get("content", {})
+                .get("parts", [{}])[0]
+                .get("text", "")
+            ).strip()
+            if not text:
+                last_error = f"{model_name}: empty response from Gemini"
+                continue
+            parsed = json.loads(text)
+            if isinstance(parsed, dict):
+                return parsed, None
+            last_error = f"{model_name}: JSON root is not an object"
+        except Exception as exc:
+            last_error = f"{model_name}: {exc}"
+
+    return None, last_error or "Unknown Gemini error"
+
+
+def _call_gemini_text(prompt: str) -> tuple[str | None, str | None]:
+    api_key = _get_gemini_api_key()
+    if not api_key:
+        return None, "GEMINI_API_KEY not found in environment or Streamlit secrets."
+
+    last_error: str | None = None
+    for model_name in _get_gemini_models():
+        try:
+            url = (
+                f"https://generativelanguage.googleapis.com/v1beta/models/"
+                f"{model_name}:generateContent?key={api_key}"
+            )
+            payload = {
+                "contents": [{"parts": [{"text": prompt}]}],
+                "generationConfig": {
+                    "temperature": 0.2,
+                },
+            }
+            r = requests.post(url, json=payload, timeout=20)
+            r.raise_for_status()
+            data = r.json()
+            text = (
+                data.get("candidates", [{}])[0]
+                .get("content", {})
+                .get("parts", [{}])[0]
+                .get("text", "")
+            ).strip()
+            if text:
+                return text, None
+            last_error = f"{model_name}: empty text response from Gemini"
+        except Exception as exc:
+            last_error = f"{model_name}: {exc}"
+
+    return None, last_error or "Unknown Gemini error"
 
 
 def build_pipeline_stepper_dot(active_step: int = 8) -> str:
@@ -110,53 +194,30 @@ def _slug_node(label: str, fallback: str, used: set[str]) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Steps 1 & 2: Generic Claim & Role Extraction (No Hardcoded Questions)
+# Steps 1 & 2: Generic Claim & Role Extraction (Gemini + Rule Fallback)
 # ---------------------------------------------------------------------------
 def extract_claim_and_variables(question: str) -> tuple[dict[str, Any], bool]:
-    api_key = _get_openai_api_key()
-    last_error: str | None = None
-
-    if api_key:
-        try:
-            from openai import OpenAI
-
-            client = OpenAI(api_key=api_key, timeout=20.0)
-            prompt = (
-                "Analyze this causal claim or research question and return strictly valid JSON with:\n"
-                "- 'question': string\n"
-                "- 'treatment': concise label for the proposed cause or intervention\n"
-                "- 'outcome': concise label for the target outcome\n"
-                "- 'confounders': list of 1 to 2 concise labels for common causes\n"
-                "- 'mediators': list of 1 to 2 concise labels for intermediate channels\n"
-                "- 'region': concise scope or 'Unspecified'\n"
-                "- 'horizon': concise time scope or 'Monthly'\n"
-                "- 'fred_candidates': optional dict mapping any label above to a valid FRED series ID if applicable, else {}\n"
-                f"Input:\n{question}"
-            )
-            for model_name in _get_openai_models():
-                try:
-                    resp = client.chat.completions.create(
-                        model=model_name,
-                        temperature=0.1,
-                        response_format={"type": "json_object"},
-                        messages=[{"role": "user", "content": prompt}],
-                    )
-                    data = json.loads(resp.choices[0].message.content or "{}")
-                    if data.get("treatment") and data.get("outcome"):
-                        data.setdefault("question", question)
-                        data.setdefault("confounders", ["Common Cause"])
-                        data.setdefault("mediators", ["Intermediate Channel"])
-                        data.setdefault("region", "Unspecified")
-                        data.setdefault("horizon", "Monthly")
-                        data.setdefault("fred_candidates", {})
-                        return data, True
-                    last_error = f"{model_name}: missing 'treatment' or 'outcome' in JSON"
-                except Exception as model_exc:
-                    last_error = f"{model_name}: {model_exc}"
-        except Exception as exc:
-            last_error = str(exc)
-    else:
-        last_error = "OPENAI_API_KEY not found in environment or Streamlit secrets."
+    prompt = (
+        "Analyze this causal claim or research question and return strictly valid JSON with:\n"
+        "- 'question': string\n"
+        "- 'treatment': concise label for the proposed cause or intervention\n"
+        "- 'outcome': concise label for the target outcome\n"
+        "- 'confounders': list of 1 to 2 concise labels for common causes\n"
+        "- 'mediators': list of 1 to 2 concise labels for intermediate channels\n"
+        "- 'region': concise scope or 'Unspecified'\n"
+        "- 'horizon': concise time scope or 'Monthly'\n"
+        "- 'fred_candidates': optional dict mapping any label above to a valid FRED series ID if applicable, else {}\n"
+        f"Input:\n{question}"
+    )
+    data, err = _call_gemini_json(prompt)
+    if data and data.get("treatment") and data.get("outcome"):
+        data.setdefault("question", question)
+        data.setdefault("confounders", ["Common Cause"])
+        data.setdefault("mediators", ["Intermediate Channel"])
+        data.setdefault("region", "Unspecified")
+        data.setdefault("horizon", "Monthly")
+        data.setdefault("fred_candidates", {})
+        return data, True
 
     stripped = re.sub(
         r"^(does|do|did|is|are|was|were|can|could|will|would|should)\s+",
@@ -187,8 +248,10 @@ def extract_claim_and_variables(question: str) -> tuple[dict[str, Any], bool]:
         "horizon": "Monthly",
         "fred_candidates": {},
     }
-    if last_error:
-        fallback["llm_error"] = last_error
+    if err:
+        fallback["llm_error"] = err
+    elif data is not None:
+        fallback["llm_error"] = "Gemini JSON missing 'treatment' or 'outcome'."
     return fallback, False
 
 
@@ -608,37 +671,20 @@ def synthesize_explanation(
         if match_rows:
             t_score = float(attr_df.loc[match_rows[0], "Attribution Score"])
 
-    api_key = _get_openai_api_key()
-    if api_key:
-        try:
-            from openai import OpenAI
-
-            client = OpenAI(api_key=api_key, timeout=20.0)
-            prompt = (
-                "Summarize these temporal-GNN and XAI findings for the user's question in "
-                "clear, cautious English. Explicitly report data provenance (real vs. synthetic) "
-                "and distinguish graph/predictive sensitivity from causal identification:\n"
-                f"Question: {claim.get('question')}\n"
-                f"Treatment: {claim.get('treatment')} | Outcome: {claim.get('outcome')}\n"
-                f"Treatment Attribution Score: {t_score}\n"
-                f"Most Sensitive Edge: {top_edge}\n"
-                f"Test RMSE: {metrics.get('test_rmse')}\n"
-                f"Data Provenance: {data_note}"
-            )
-            for model_name in _get_openai_models():
-                try:
-                    resp = client.chat.completions.create(
-                        model=model_name,
-                        temperature=0.2,
-                        messages=[{"role": "user", "content": prompt}],
-                    )
-                    txt = (resp.choices[0].message.content or "").strip()
-                    if txt:
-                        return txt, True
-                except Exception:
-                    continue
-        except Exception:
-            pass
+    prompt = (
+        "Summarize these temporal-GNN and XAI findings for the user's question in "
+        "clear, cautious English. Explicitly report data provenance (real vs. synthetic) "
+        "and distinguish graph/predictive sensitivity from causal identification:\n"
+        f"Question: {claim.get('question')}\n"
+        f"Treatment: {claim.get('treatment')} | Outcome: {claim.get('outcome')}\n"
+        f"Treatment Attribution Score: {t_score}\n"
+        f"Most Sensitive Edge: {top_edge}\n"
+        f"Test RMSE: {metrics.get('test_rmse')}\n"
+        f"Data Provenance: {data_note}"
+    )
+    txt, _ = _call_gemini_text(prompt)
+    if txt:
+        return txt, True
 
     summary = (
         f"For **{claim.get('question')}** (*Treatment:* {claim.get('treatment')} -> "
