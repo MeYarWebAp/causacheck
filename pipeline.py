@@ -81,6 +81,13 @@ class WorkflowResult:
 # ---------------------------------------------------------------------------
 # Gemini Client & Text Helpers
 # ---------------------------------------------------------------------------
+_LAST_LLM_ERROR: str | None = None
+
+
+def get_last_llm_error() -> str | None:
+    return _LAST_LLM_ERROR
+
+
 def _get_secret_or_env(name: str) -> str | None:
     try:
         import streamlit as st
@@ -106,9 +113,14 @@ def _call_gemini_json(
     model: str | None = None,
     max_output_tokens: int = 8192,
 ) -> tuple[dict[str, Any] | None, bool]:
+    global _LAST_LLM_ERROR
+    _LAST_LLM_ERROR = None
+
     api_key = _get_gemini_api_key()
     if not api_key:
+        _LAST_LLM_ERROR = "No GEMINI_API_KEY or GOOGLE_API_KEY found in Streamlit secrets or environment."
         return None, False
+
     resolved_model = (model or "").strip() or _get_gemini_model()
     try:
         from google import genai
@@ -125,6 +137,7 @@ def _call_gemini_json(
         )
         raw = (getattr(response, "text", None) or "").strip()
         if not raw:
+            _LAST_LLM_ERROR = f"Empty response text from model '{resolved_model}'."
             return None, False
         cleaned = re.sub(
             r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.IGNORECASE | re.DOTALL
@@ -132,8 +145,10 @@ def _call_gemini_json(
         parsed = json.loads(cleaned)
         if isinstance(parsed, dict):
             return parsed, True
+        _LAST_LLM_ERROR = f"Parsed JSON from '{resolved_model}' was not a dict."
         return None, False
-    except Exception:
+    except Exception as exc:
+        _LAST_LLM_ERROR = f"{type(exc).__name__}: {exc}"
         return None, False
 
 
@@ -142,9 +157,14 @@ def _call_gemini_text(
     model: str | None = None,
     max_output_tokens: int = 4096,
 ) -> tuple[str | None, bool]:
+    global _LAST_LLM_ERROR
+    _LAST_LLM_ERROR = None
+
     api_key = _get_gemini_api_key()
     if not api_key:
+        _LAST_LLM_ERROR = "No GEMINI_API_KEY or GOOGLE_API_KEY found in Streamlit secrets or environment."
         return None, False
+
     resolved_model = (model or "").strip() or _get_gemini_model()
     try:
         from google import genai
@@ -157,8 +177,12 @@ def _call_gemini_text(
             config=types.GenerateContentConfig(max_output_tokens=max_output_tokens),
         )
         txt = (getattr(response, "text", None) or "").strip()
-        return (txt or None), bool(txt)
-    except Exception:
+        if not txt:
+            _LAST_LLM_ERROR = f"Empty text response from model '{resolved_model}'."
+            return None, False
+        return txt, True
+    except Exception as exc:
+        _LAST_LLM_ERROR = f"{type(exc).__name__}: {exc}"
         return None, False
 
 
@@ -512,7 +536,6 @@ Respond strictly as JSON:
         label_to_id[clean_lbl.lower()] = node_id
         return node_id
 
-    # Register confirmed influencing & depending variables first so LLM edges can match them
     add_domain_node(inf_var, "Treatment", "Confirmed influencing variable", "Influencing")
     add_domain_node(dep_var, "Outcome", "Confirmed depending variable", "Depending")
 
