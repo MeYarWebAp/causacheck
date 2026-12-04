@@ -15,10 +15,10 @@ import torch.nn as nn
 
 STEP_DEFINITIONS: list[tuple[int, str, str]] = [
     (1, "Claim Parsing", "Extract treatment, outcome, region & horizon"),
-    (2, "Variables", "Identify treatment, confounders, mediators & outcome"),
+    (2, "Variables", "Identify confounders, treatment, mediators & outcome"),
     (3, "Proxies & Roles", "Map concepts to empirical series or proxies"),
     (4, "Data & Provenance", "Fetch real FRED series & flag synthetic series"),
-    (5, "Causal DAG", "Build question-specific DAG & validate acyclicity"),
+    (5, "Causal DAG", "Build directed graph & validate acyclicity"),
     (6, "Temporal GNN", "Train time-aware PyTorch GNN on N nodes"),
     (7, "XAI Attribution", "Compute feature & edge sensitivity"),
     (8, "Synthesis", "Generate calibrated natural-language verdict"),
@@ -93,7 +93,7 @@ def _slug_node(label: str, fallback: str, used: set[str]) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Steps 1 & 2: General Claim & Causal Role Extraction (LLM + Rule Fallback)
+# Steps 1 & 2: Generic Claim & Role Extraction (No Hardcoded Questions)
 # ---------------------------------------------------------------------------
 def extract_claim_and_variables(question: str) -> tuple[dict[str, Any], bool]:
     api_key = _get_openai_api_key()
@@ -103,17 +103,16 @@ def extract_claim_and_variables(question: str) -> tuple[dict[str, Any], bool]:
 
             client = OpenAI(api_key=api_key)
             prompt = (
-                "You are an econometrician and causal inference assistant. "
-                "Analyze ANY causal research question or claim and return strictly valid JSON with:\n"
+                "Analyze this causal claim or research question and return strictly valid JSON with:\n"
                 "- 'question': string\n"
-                "- 'treatment': short label of the causal intervention/exposure\n"
-                "- 'outcome': short label of the target outcome\n"
-                "- 'confounders': list of 1 to 2 short labels (common causes of treatment and outcome)\n"
-                "- 'mediators': list of 1 to 2 short labels (intermediate transmission mechanisms)\n"
-                "- 'region': string (e.g. 'Euro Area', 'United States', 'Germany', 'Global')\n"
-                "- 'horizon': string (e.g. 'Monthly since 2005')\n"
-                "- 'fred_candidates': dict mapping short concept labels to likely FRED series IDs (e.g. 'DEXUSEU', 'CPIAUCSL', 'FEDFUNDS', 'DCOILBRENTEU', 'UNRATE')\n"
-                f"Question:\n{question}"
+                "- 'treatment': concise label for the proposed cause or intervention\n"
+                "- 'outcome': concise label for the target outcome\n"
+                "- 'confounders': list of 1 to 2 concise labels for common causes\n"
+                "- 'mediators': list of 1 to 2 concise labels for intermediate channels\n"
+                "- 'region': concise scope or 'Unspecified'\n"
+                "- 'horizon': concise time scope or 'Monthly'\n"
+                "- 'fred_candidates': optional dict mapping any label above to a valid FRED series ID if applicable, else {}\n"
+                f"Input:\n{question}"
             )
             resp = client.chat.completions.create(
                 model="gpt-4o-mini",
@@ -124,55 +123,43 @@ def extract_claim_and_variables(question: str) -> tuple[dict[str, Any], bool]:
             data = json.loads(resp.choices[0].message.content or "{}")
             if data.get("treatment") and data.get("outcome"):
                 data.setdefault("question", question)
-                data.setdefault("confounders", ["Macro Regime"])
-                data.setdefault("mediators", ["Transmission Channel"])
-                data.setdefault("region", "Global / Macro")
-                data.setdefault("horizon", "Monthly since 2005")
+                data.setdefault("confounders", ["Common Cause"])
+                data.setdefault("mediators", ["Intermediate Channel"])
+                data.setdefault("region", "Unspecified")
+                data.setdefault("horizon", "Monthly")
                 data.setdefault("fred_candidates", {})
                 return data, True
         except Exception:
             pass
 
-    q_low = question.lower()
-    if any(k in q_low for k in ["minimum wage", "mindestlohn"]):
-        treatment = "Minimum Wage Increase"
-        outcome = "Employment Rate"
-        confounders = ["GDP Growth"]
-        mediators = ["Labor Cost"]
-        fred_map = {treatment: "UNRATE", confounders[0]: "INDPRO", mediators[0]: "CES0500000003"}
-    elif any(k in q_low for k in ["interest rate", "zins", "fed", "ecb", "ezb"]):
-        treatment = "Interest Rate Hike"
-        outcome = "Inflation / Prices"
-        confounders = ["Oil Price"]
-        mediators = ["Credit / Demand"]
-        fred_map = {treatment: "FEDFUNDS", outcome: "CPIAUCSL", confounders[0]: "DCOILBRENTEU"}
-    elif any(k in q_low for k in ["euro", "eur/usd", "exchange rate", "wechselkurs", "abwertung", "depreciation"]):
-        treatment = "EUR/USD Depreciation"
-        outcome = "Inflation (HICP/CPI)"
-        confounders = ["Brent Oil"]
-        mediators = ["Import Prices"]
-        fred_map = {treatment: "DEXUSEU", outcome: "CPIAUCSL", confounders[0]: "DCOILBRENTEU"}
+    stripped = re.sub(
+        r"^(does|do|did|is|are|was|were|can|could|will|would|should)\s+",
+        "",
+        question.strip(),
+        flags=re.I,
+    )
+    parts = re.split(
+        r"\b(?:necessarily\s+)?(?:lead|leads|led|cause|causes|caused|affect|affects|affected|impact|impacts|impacted|drive|drives|drove|increase|increases|decrease|decreases|führt\s+zu|bewirkt)\b",
+        stripped,
+        maxsplit=1,
+        flags=re.I,
+    )
+    if len(parts) == 2 and parts[0].strip() and parts[1].strip():
+        treatment = parts[0].strip(" ?.,")[:50]
+        outcome = parts[1].strip(" ?.,")[:50]
     else:
-        parts = re.split(r"\b(?:cause|causes|affect|affects|impact|impacts|lead to|leads to|führt zu|bewirkt)\b", question, maxsplit=1, flags=re.I)
-        if len(parts) == 2:
-            treatment = parts[0].strip(" ?.,")[:45] or "Proposed Cause"
-            outcome = parts[1].strip(" ?.,")[:45] or "Observed Outcome"
-        else:
-            treatment = "Intervention / Exposure"
-            outcome = "Target Outcome"
-        confounders = ["Macro Cycle"]
-        mediators = ["Direct Mechanism"]
-        fred_map = {}
+        treatment = stripped.strip(" ?.,")[:50] or "Treatment"
+        outcome = "Outcome"
 
     fallback = {
         "question": question,
         "treatment": treatment,
         "outcome": outcome,
-        "confounders": confounders,
-        "mediators": mediators,
-        "region": "Euro Area" if any(w in q_low for w in ["euro", "euroraum", "germany", "deutschland"]) else "United States / Global",
-        "horizon": "Monthly since 2005",
-        "fred_candidates": fred_map,
+        "confounders": ["Common Cause"],
+        "mediators": ["Intermediate Channel"],
+        "region": "Unspecified",
+        "horizon": "Monthly",
+        "fred_candidates": {},
     }
     return fallback, False
 
@@ -207,14 +194,9 @@ def _fetch_fred_monthly_series(series_id: str, start_date: str = "2005-01-01") -
         monthly = s.resample("ME").mean().dropna()
         if len(monthly) < 24:
             return None
-        # Growth rate for price/level series; level difference for rates
         if any(tag in sid for tag in ["RATE", "FEDFUNDS", "GS10", "TB3MS", "UNRATE"]):
-            out = monthly.diff().dropna()
-        else:
-            out = monthly.pct_change().dropna() * 100.0
-        if sid == "DEXUSEU":
-            out = -out
-        return out
+            return monthly.diff().dropna()
+        return monthly.pct_change().dropna() * 100.0
     except Exception:
         return None
 
@@ -229,8 +211,8 @@ def build_nodes_and_data(claim: dict[str, Any]) -> tuple[
     used_ids: set[str] = set()
     node_specs: list[dict[str, str]] = []
 
-    confounders = [str(c) for c in claim.get("confounders", []) if str(c).strip()][:2] or ["Macro Cycle"]
-    mediators = [str(m) for m in claim.get("mediators", []) if str(m).strip()][:2] or ["Transmission"]
+    confounders = [str(c) for c in claim.get("confounders", []) if str(c).strip()][:2] or ["Common Cause"]
+    mediators = [str(m) for m in claim.get("mediators", []) if str(m).strip()][:2] or ["Intermediate Channel"]
     treatment_label = str(claim.get("treatment", "Treatment")).strip()
     outcome_label = str(claim.get("outcome", "Outcome")).strip()
     fred_map: dict[str, str] = claim.get("fred_candidates", {}) or {}
@@ -258,7 +240,6 @@ def build_nodes_and_data(claim: dict[str, Any]) -> tuple[
             "series_id": str(fred_map.get(lbl, "")).strip(),
         })
 
-    # Outcome must be last so column/node index -1 is always the target outcome
     node_specs.append({
         "id": _slug_node(outcome_label, "Outcome", used_ids),
         "label": outcome_label,
@@ -282,7 +263,7 @@ def build_nodes_and_data(claim: dict[str, Any]) -> tuple[
             status = "SYNTHETIC / MODELED"
             source = "Synthetic Generator"
             details = (
-                f"FRED series '{sid}' unavailable/not mapped; generated synthetic series"
+                f"FRED series '{sid}' unavailable; generated synthetic series"
                 if sid
                 else "No FRED series mapped; generated synthetic series"
             )
@@ -302,7 +283,6 @@ def build_nodes_and_data(claim: dict[str, Any]) -> tuple[
             "Lags": "t-1..t-4",
         })
 
-    # Harmonize time index across any real series, or create standard monthly index
     if real_series:
         base_df = pd.DataFrame(real_series).dropna(how="all").sort_index()
         if len(base_df) < 36:
@@ -321,7 +301,6 @@ def build_nodes_and_data(claim: dict[str, Any]) -> tuple[
             if s_aligned.notna().sum() >= 24:
                 cols_data[nid] = s_aligned.interpolate(limit_direction="both").fillna(0.0).to_numpy(dtype=np.float64)
                 continue
-            # Mark as synthetic if too sparse after alignment
             for row in provenance_rows:
                 if row["Node"] == nid:
                     row["Data Status"] = "SYNTHETIC / MODELED"
@@ -330,7 +309,6 @@ def build_nodes_and_data(claim: dict[str, Any]) -> tuple[
                 if row["Node"] == nid:
                     row["Data Type"] = "SYNTHETIC / MODELED"
 
-        # Generate structured synthetic series consistent with DAG roles
         if spec["role"] == "Confounder":
             cols_data[nid] = rng.normal(0.0, 1.0, n)
         elif spec["role"] == "Treatment":
@@ -341,7 +319,7 @@ def build_nodes_and_data(claim: dict[str, Any]) -> tuple[
             src_vals = [v for k, v in cols_data.items() if any(c["id"] == k and c["role"] in ("Confounder", "Treatment") for c in node_specs)]
             src_mix = np.mean(src_vals, axis=0) if src_vals else np.zeros(n)
             cols_data[nid] = 0.40 * np.roll(src_mix, 1) + rng.normal(0.0, 0.8, n)
-        else:  # Outcome
+        else:
             upstream = [v for k, v in cols_data.items() if k != nid]
             up_mix = np.mean(upstream, axis=0) if upstream else np.zeros(n)
             cols_data[nid] = 0.25 + 0.45 * np.roll(up_mix, 1) + rng.normal(0.0, 0.5, n)
@@ -354,7 +332,7 @@ def build_nodes_and_data(claim: dict[str, Any]) -> tuple[
     syn_count = len(provenance_rows) - real_count
     note = (
         f"{real_count} of {len(provenance_rows)} series use REAL live FRED data; "
-        f"{syn_count} series are explicitly SYNTHETIC / MODELED where live data was unavailable or unmapped."
+        f"{syn_count} series are explicitly SYNTHETIC / MODELED."
     )
     return node_specs, ind_df, ts_df, prov_df, note
 
@@ -423,7 +401,7 @@ def build_causal_graph(node_specs: list[dict[str, str]]) -> tuple[list[tuple[str
         dot_lines.append(f'  {n["id"]} [label="{lbl}", fillcolor="{fill}"];')
 
     for u, v, role in edges:
-        style = ' [label="' + role + '"]'
+        style = f' [label="{role}"]'
         if "Mediator" in role:
             style = f' [label="{role}", penwidth=2.0]'
         elif "Direct" in role:
@@ -584,7 +562,7 @@ def train_gnn_and_explain(
 
 
 # ---------------------------------------------------------------------------
-# Step 8: Question-Specific Natural-Language Synthesis
+# Step 8: Generic Natural-Language Synthesis
 # ---------------------------------------------------------------------------
 def synthesize_explanation(
     claim: dict[str, Any],
@@ -609,10 +587,9 @@ def synthesize_explanation(
 
             client = OpenAI(api_key=api_key)
             prompt = (
-                "Summarize these temporal-GNN and XAI causal-check findings for the user's "
-                "specific question in clear, cautious English. Explicitly mention data provenance "
-                "(real vs. synthetic series) and distinguish model/path sensitivity from true "
-                "causal identification:\n"
+                "Summarize these temporal-GNN and XAI findings for the user's question in "
+                "clear, cautious English. Explicitly report data provenance (real vs. synthetic) "
+                "and distinguish graph/predictive sensitivity from causal identification:\n"
                 f"Question: {claim.get('question')}\n"
                 f"Treatment: {claim.get('treatment')} | Outcome: {claim.get('outcome')}\n"
                 f"Treatment Attribution Score: {t_score}\n"
@@ -633,12 +610,12 @@ def synthesize_explanation(
 
     summary = (
         f"For **{claim.get('question')}** (*Treatment:* {claim.get('treatment')} -> "
-        f"*Outcome:* {claim.get('outcome')}), the Temporal GNN achieves a test RMSE of "
+        f"*Outcome:* {claim.get('outcome')}), the Temporal GNN reaches a test RMSE of "
         f"**{metrics['test_rmse']}** (*{metrics['attribution_method']}*). The treatment node "
-        f"shows a lagged attribution score of **{t_score:.4f}**, with the highest edge-ablation "
-        f"sensitivity along **{top_edge}**.\n\n"
-        f"**Provenance & Causal Caveat:** {data_note} Predictive and edge-ablation sensitivity "
-        f"captures dynamic patterns in the underlying series, not exogenous causal identification."
+        f"has an attribution score of **{t_score:.4f}**, with highest edge sensitivity along "
+        f"**{top_edge}**.\n\n"
+        f"**Provenance & Causal Caveat:** {data_note} Model attribution reflects predictive "
+        f"and graph-path sensitivity rather than exogenous causal identification."
     )
     return summary, False
 
@@ -660,14 +637,14 @@ def run_full_causal_workflow(
     log(2, "Step 2/8 — Identifying confounders, treatment, mediators, and outcome...")
     _ = (claim.get("confounders"), claim.get("mediators"))
 
-    log(3, "Step 3/8 — Mapping roles to empirical indicators and candidate series...")
+    log(3, "Step 3/8 — Mapping roles to indicators and candidate series...")
     log(4, "Step 4/8 — Fetching real FRED data and flagging synthetic series...")
     node_specs, indicators_df, ts_df, prov_df, data_note = build_nodes_and_data(claim)
 
-    log(5, "Step 5/8 — Constructing question-specific DAG and validating acyclicity...")
+    log(5, "Step 5/8 — Constructing causal DAG and validating acyclicity...")
     edges, dot_graph = build_causal_graph(node_specs)
 
-    log(6, "Step 6/8 — Training Temporal Causal GNN across all graph nodes...")
+    log(6, "Step 6/8 — Training Temporal Causal GNN across graph nodes...")
     log(7, "Step 7/8 — Computing feature attribution and edge-ablation sensitivity...")
     metrics, attr_df, edge_xai_df = train_gnn_and_explain(ts_df, node_specs, edges)
 
