@@ -6,14 +6,14 @@ from pipeline import STEP_DEFINITIONS, build_pipeline_stepper_dot, run_full_caus
 
 
 st.set_page_config(
-    page_title="causacheck — Question-Agnostic Causal & Temporal GNN Engine",
+    page_title="causacheck — Data-Grounded Causal & Temporal GNN Engine",
     layout="wide",
 )
 
 st.title("causacheck")
 st.caption(
-    "9-step causal discovery, database routing, provenance-aware series alignment, "
-    "Temporal GNN modeling, and XAI attribution."
+    "9-step data-grounded causal workflow: claim parsing, catalog discovery (FRED / Eurostat / World Bank), "
+    "grounded variable selection, provenance tracking, alignment diagnostics, Temporal GNN & XAI."
 )
 
 question = st.text_input(
@@ -67,22 +67,23 @@ if run_clicked:
     col2.metric("Test MAE", result.metrics.get("test_mae"))
     col3.metric(
         "Train / Test Windows",
-        f"{result.metrics.get('train_samples')} / {result.metrics.get('test_samples')}",
+        f"{result.metrics.get(\'train_samples\')} / {result.metrics.get(\'test_samples\')}",
     )
     col4.metric("LLM Active", "Yes" if result.llm_used else "Fallback")
 
     st.info(result.data_source_note)
 
-    tab1, tab2, tab3 = st.tabs([
+    tab1, tab2, tab3, tab4 = st.tabs([
         "Verdict & Caveats",
         "Causal DAG & XAI",
-        "Database Discovery & Provenance",
+        "Catalog & Grounding",
+        "Provenance & Diagnostics",
     ])
 
     with tab1:
         st.subheader("Synthesis & Causal Caveats")
         st.markdown(result.summary)
-        st.caption(f"Attribution method: {result.metrics.get('attribution_method')}")
+        st.caption(f"Attribution method: {result.metrics.get(\'attribution_method\')}")
 
     with tab2:
         st.subheader("Causal DAG")
@@ -95,16 +96,25 @@ if run_clicked:
         st.subheader("Edge-Ablation Sensitivity")
         st.dataframe(result.edge_xai_df, use_container_width=True)
 
+        st.subheader("Provenance & Treatment Sensitivity Checks")
+        st.dataframe(result.sensitivity_df, use_container_width=True)
+
     with tab3:
-        st.subheader("Parsed Claim & Variables")
+        st.subheader("Parsed Claim")
         st.json(result.claim)
 
-        st.subheader("Step 4 — Database Discovery & Routing")
-        st.dataframe(result.discovery_df, use_container_width=True)
+        st.subheader("Step 2 — Discovered Catalog Candidates")
+        st.dataframe(result.catalog_df, use_container_width=True)
 
-        st.subheader("Step 5 — Series Provenance & Indicators")
-        st.dataframe(result.provenance_df, use_container_width=True)
+        st.subheader("Step 3 — Data-Grounded Variables & Bindings")
         st.dataframe(result.indicators, use_container_width=True)
+
+    with tab4:
+        st.subheader("Step 4 — Series Provenance")
+        st.dataframe(result.provenance_df, use_container_width=True)
+
+        st.subheader("Step 5 — Alignment & Statistical Diagnostics")
+        st.dataframe(result.diagnostics_df, use_container_width=True)
 
         st.subheader("Aligned Time Series")
         st.line_chart(result.timeseries)

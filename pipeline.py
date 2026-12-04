@@ -14,15 +14,15 @@ import torch.nn as nn
 
 
 STEP_DEFINITIONS: list[tuple[int, str, str]] = [
-    (1, "Claim Parsing", "Extract treatment, outcome, region & horizon"),
-    (2, "Variables", "Identify confounders, treatment, mediators & outcome"),
-    (3, "Proxies & Roles", "Map concepts to empirical indicators or proxies"),
-    (4, "Database Discovery", "Route each indicator to relevant databases & series"),
-    (5, "Data & Provenance", "Fetch live series & flag synthetic/modeled series"),
+    (1, "Claim Parsing", "Extract treatment, outcome, region, horizon & search terms"),
+    (2, "Catalog Discovery", "Search FRED, Eurostat & World Bank catalogs for real series"),
+    (3, "Grounded Variables", "Select roles & indicators anchored in discovered data/proxies"),
+    (4, "Data & Provenance", "Fetch live series, align frequencies & flag synthetic series"),
+    (5, "Alignment Diagnostics", "Check sample overlap, stationarity & linear lead-lag baselines"),
     (6, "Causal DAG", "Build directed graph & validate acyclicity"),
     (7, "Temporal GNN", "Train time-aware PyTorch GNN on N nodes"),
-    (8, "XAI Attribution", "Compute feature & edge sensitivity"),
-    (9, "Synthesis", "Generate calibrated natural-language verdict"),
+    (8, "XAI & Sensitivity", "Compute node/edge attribution & real-vs-synthetic sensitivity"),
+    (9, "Synthesis", "Generate calibrated verdict with provenance & causal caveats"),
 ]
 
 _WB_INDICATOR_CACHE: list[tuple[str, str]] | None = None
@@ -62,10 +62,11 @@ _EU_COUNTRIES: dict[str, str] = {
 @dataclass
 class WorkflowResult:
     claim: dict[str, Any]
+    catalog_df: pd.DataFrame
     indicators: pd.DataFrame
-    discovery_df: pd.DataFrame
     timeseries: pd.DataFrame
     provenance_df: pd.DataFrame
+    diagnostics_df: pd.DataFrame
     dot_graph: str
     step_graph_dot: str
     graph_edges: list[tuple[str, str, str]]
@@ -73,6 +74,7 @@ class WorkflowResult:
     metrics: dict[str, Any]
     shap_df: pd.DataFrame
     edge_xai_df: pd.DataFrame
+    sensitivity_df: pd.DataFrame
     summary: str
     data_source_note: str
     llm_used: bool
@@ -256,29 +258,27 @@ def _extract_keywords(text: str) -> list[str]:
 
 
 # ---------------------------------------------------------------------------
-# Steps 1 & 2: Generic Claim & Role Extraction (Gemini + Rule Fallback)
+# Step 1: Generic Claim Parsing (Gemini + Rule Fallback)
 # ---------------------------------------------------------------------------
-def extract_claim_and_variables(question: str) -> tuple[dict[str, Any], bool]:
+def parse_claim(question: str) -> tuple[dict[str, Any], bool]:
     prompt = (
-        "Analyze this causal claim or research question and return strictly valid JSON with:\n"
-        "- 'question': string\n"
-        "- 'treatment': concise label for the proposed cause or intervention\n"
-        "- 'outcome': concise label for the target outcome\n"
-        "- 'confounders': list of 1 to 2 concise labels for common causes\n"
-        "- 'mediators': list of 1 to 2 concise labels for intermediate channels\n"
-        "- 'region': concise scope (country/region name or ISO code if mentioned or implied, else 'WLD' or 'USA')\n"
-        "- 'horizon': concise time scope or 'Monthly'\n"
-        "- 'fred_candidates': optional dict mapping any label above to a FRED series ID ONLY if confident\n"
+        "Parse this causal claim or research question and return strictly valid JSON with:\n"
+        "- \'question\': string\n"
+        "- \'treatment\': concise label for the proposed cause or intervention\n"
+        "- \'outcome\': concise label for the target outcome\n"
+        "- \'region\': concise region/country/ISO code mentioned or implied, else \'WLD\'\n"
+        "- \'horizon\': concise time scope or \'Monthly\'\n"
+        "- \'search_terms\': list of 3 to 6 concise empirical search keywords/phrases covering treatment, outcome, context & confounders\n"
         f"Input:\n{question}"
     )
     data, err = _call_gemini_json(prompt)
     if data and data.get("treatment") and data.get("outcome"):
         data.setdefault("question", question)
-        data.setdefault("confounders", ["Common Cause"])
-        data.setdefault("mediators", ["Intermediate Channel"])
         data.setdefault("region", "WLD")
         data.setdefault("horizon", "Monthly")
-        data.setdefault("fred_candidates", {})
+        terms = data.get("search_terms")
+        if not isinstance(terms, list) or not terms:
+            data["search_terms"] = _extract_keywords(f"{data['treatment']} {data['outcome']} {question}")[:6]
         return data, True
 
     stripped = re.sub(
@@ -304,77 +304,328 @@ def extract_claim_and_variables(question: str) -> tuple[dict[str, Any], bool]:
         "question": question,
         "treatment": treatment,
         "outcome": outcome,
-        "confounders": ["Common Cause"],
-        "mediators": ["Intermediate Channel"],
         "region": "WLD",
         "horizon": "Monthly",
-        "fred_candidates": {},
+        "search_terms": _extract_keywords(f"{treatment} {outcome} {question}")[:6],
     }
     if err:
         fallback["llm_error"] = err
     elif data is not None:
-        fallback["llm_error"] = "Gemini JSON missing 'treatment' or 'outcome'."
+        fallback["llm_error"] = "Gemini JSON missing \'treatment\' or \'outcome\'."
     return fallback, False
 
 
 # ---------------------------------------------------------------------------
-# Step 3: Node Schema & Indicator Mapping
+# Step 2: Catalog Discovery (Search FRED, Eurostat & World Bank Right After Step 1)
 # ---------------------------------------------------------------------------
-def build_node_schema(claim: dict[str, Any]) -> tuple[list[dict[str, Any]], pd.DataFrame]:
+def _load_world_bank_indicators() -> list[tuple[str, str]]:
+    global _WB_INDICATOR_CACHE
+    if _WB_INDICATOR_CACHE is not None:
+        return _WB_INDICATOR_CACHE
+    try:
+        r = requests.get(
+            "https://api.worldbank.org/v2/indicator",
+            params={"format": "json", "per_page": 20000},
+            timeout=12,
+        )
+        r.raise_for_status()
+        payload = r.json()
+        if isinstance(payload, list) and len(payload) >= 2 and isinstance(payload[1], list):
+            items: list[tuple[str, str]] = []
+            for row in payload[1]:
+                code = str(row.get("id", "")).strip()
+                name = str(row.get("name", "")).strip()
+                if code and name:
+                    items.append((code, name))
+            _WB_INDICATOR_CACHE = items
+            return items
+    except Exception:
+        pass
+    _WB_INDICATOR_CACHE = []
+    return []
+
+
+def _resolve_wb_country(region: str) -> str:
+    reg = (region or "").strip().upper()
+    mapping = {
+        "US": "USA", "USA": "USA", "UNITED STATES": "USA",
+        "DE": "DEU", "GERMANY": "DEU", "DEUTSCHLAND": "DEU",
+        "UK": "GBR", "UNITED KINGDOM": "GBR",
+        "FR": "FRA", "FRANCE": "FRA",
+        "JP": "JPN", "JAPAN": "JPN",
+        "IN": "IND", "INDIA": "IND",
+        "CN": "CHN", "CHINA": "CHN",
+        "WORLD": "WLD", "GLOBAL": "WLD", "UNSPECIFIED": "WLD",
+    }
+    if reg in mapping:
+        return mapping[reg]
+    if len(reg) == 3 and reg.isalpha():
+        return reg
+    return "WLD"
+
+
+def _resolve_eurostat_geo(region: str) -> str:
+    reg = (region or "").strip().upper()
+    if reg in _EU_COUNTRIES:
+        return reg
+    for code, name in _EU_COUNTRIES.items():
+        if name.lower() in reg.lower():
+            return code
+    return "EU27_2020"
+
+
+def _search_fred_catalog(query: str, limit: int = 4) -> list[dict[str, str]]:
+    cleaned = " ".join(_extract_keywords(query)[:4])
+    if not cleaned:
+        return []
+    found: list[dict[str, str]] = []
+    fred_key = _get_fred_api_key()
+    if fred_key:
+        try:
+            r = requests.get(
+                "https://api.stlouisfed.org/fred/series/search",
+                params={"search_text": cleaned, "api_key": fred_key, "file_type": "json", "limit": limit},
+                timeout=8,
+            )
+            r.raise_for_status()
+            for item in r.json().get("seriess", []):
+                sid = str(item.get("id", "")).strip()
+                title = str(item.get("title", "")).strip()
+                if sid:
+                    found.append({"source": "FRED", "id": sid, "name": title or sid})
+        except Exception:
+            pass
+    if not found:
+        try:
+            r = requests.get(
+                "https://fred.stlouisfed.org/tags/series",
+                params={"t": cleaned},
+                timeout=8,
+                headers={"User-Agent": "Mozilla/5.0"},
+            )
+            r.raise_for_status()
+            seen: set[str] = set()
+            for sid in re.findall(r"/series/([A-Z0-9_]{3,25})", r.text):
+                if not sid.startswith("CATEGORY") and sid not in seen:
+                    seen.add(sid)
+                    found.append({"source": "FRED", "id": sid, "name": f"FRED series {sid}"})
+                    if len(found) >= limit:
+                        break
+        except Exception:
+            pass
+    return found
+
+
+def _search_wb_catalog(query: str, limit: int = 4) -> list[dict[str, str]]:
+    tokens = _extract_keywords(query)
+    catalog = _load_world_bank_indicators()
+    if not tokens or not catalog:
+        return []
+    scored: list[tuple[int, str, str]] = []
+    for code, name in catalog:
+        low = name.lower()
+        hits = sum(1 for tok in tokens if tok in low)
+        if hits > 0:
+            score = hits * 10 - len(code)
+            scored.append((score, code, name))
+    scored.sort(reverse=True)
+    return [
+        {"source": "World Bank", "id": code, "name": name}
+        for _, code, name in scored[:limit]
+    ]
+
+
+def _search_eurostat_catalog(query: str) -> list[dict[str, str]]:
+    tokens = set(_extract_keywords(query))
+    if not tokens:
+        return []
+    matches: list[tuple[str, str]] = []
+    if tokens & {"divorce", "divorces"}:
+        matches.append(("demo_ndivind", "Crude divorce rate and divorce indicators (Eurostat)"))
+    if tokens & {"marriage", "marriages", "marrying", "union"}:
+        matches.append(("demo_nsinagec", "Mean age at first marriage by sex (Eurostat)"))
+        matches.append(("demo_nind", "Demographic balance and marriage indicators (Eurostat)"))
+    if tokens & {"fertility", "birth", "births"}:
+        matches.append(("demo_fer", "Fertility rates and live births (Eurostat)"))
+    if tokens & {"mortality", "death", "deaths"}:
+        matches.append(("demo_mor", "Mortality indicators (Eurostat)"))
+    if tokens & {"population", "demography", "demographic"}:
+        matches.append(("demo_ind", "Demographic indicators (Eurostat)"))
+    dedup: list[dict[str, str]] = []
+    seen: set[str] = set()
+    for code, desc in matches:
+        if code not in seen:
+            seen.add(code)
+            dedup.append({"source": "Eurostat", "id": code, "name": desc})
+    return dedup[:3]
+
+
+def discover_catalog_candidates(claim: dict[str, Any]) -> tuple[list[dict[str, str]], pd.DataFrame]:
+    terms_raw = claim.get("search_terms", [])
+    seed_queries: list[str] = [
+        str(claim.get("treatment", "")).strip(),
+        str(claim.get("outcome", "")).strip(),
+    ]
+    if isinstance(terms_raw, list):
+        seed_queries.extend(str(t).strip() for t in terms_raw if str(t).strip())
+
+    clean_queries: list[str] = []
+    for q in seed_queries:
+        if q and q.lower() not in {x.lower() for x in clean_queries}:
+            clean_queries.append(q)
+    clean_queries = clean_queries[:6]
+
+    candidates: list[dict[str, str]] = []
+    seen_keys: set[tuple[str, str]] = set()
+    rows: list[dict[str, str]] = []
+
+    for q in clean_queries:
+        q_hits: list[dict[str, str]] = []
+        q_hits.extend(_search_eurostat_catalog(q))
+        q_hits.extend(_search_wb_catalog(q, limit=3))
+        q_hits.extend(_search_fred_catalog(q, limit=3))
+
+        for item in q_hits:
+            key = (item["source"], item["id"])
+            if key not in seen_keys:
+                seen_keys.add(key)
+                enriched = {**item, "query": q}
+                candidates.append(enriched)
+                rows.append({
+                    "Search Term": q,
+                    "Database": item["source"],
+                    "Series / Dataset ID": item["id"],
+                    "Catalog Indicator": item["name"],
+                })
+
+    if not rows:
+        rows.append({
+            "Search Term": ", ".join(clean_queries) or "General",
+            "Database": "None Matched",
+            "Series / Dataset ID": "—",
+            "Catalog Indicator": "No catalog series matched; downstream variables may use synthetic series",
+        })
+
+    return candidates, pd.DataFrame(rows)
+
+
+# ---------------------------------------------------------------------------
+# Step 3: Data-Grounded Variable & Role Selection (Claim + Discovered Catalog)
+# ---------------------------------------------------------------------------
+def select_grounded_variables(
+    claim: dict[str, Any],
+    catalog_candidates: list[dict[str, str]],
+) -> tuple[list[dict[str, Any]], pd.DataFrame, bool]:
+    catalog_summary = [
+        {
+            "source": c["source"],
+            "id": c["id"],
+            "name": c["name"],
+            "matched_term": c.get("query", ""),
+        }
+        for c in catalog_candidates[:18]
+    ]
+
+    prompt = (
+        "Given the user\'s causal question and the real catalog series discovered across FRED, "
+        "Eurostat, and World Bank, select a causal variable set grounded in real catalog "
+        "series whenever relevant, while preserving the user\'s intended treatment and outcome.\n"
+        "Return strictly valid JSON with:\n"
+        "- \'treatment_label\': concise label for treatment\n"
+        "- \'outcome_label\': concise label for outcome\n"
+        "- \'confounders\': list of 1 to 2 concise labels (prefer real catalog indicators if applicable)\n"
+        "- \'mediators\': list of 1 to 2 concise labels\n"
+        "- \'bindings\': dict mapping any selected label to an object {\'source\': \'FRED\'|\'Eurostat\'|\'World Bank\', \'id\': \'<series_or_dataset_id>\'} ONLY when it matches that concept\n"
+        f"Question: {claim.get(\'question\')}\n"
+        f"Treatment: {claim.get(\'treatment\')} | Outcome: {claim.get(\'outcome\')} | Region: {claim.get(\'region\')}\n"
+        f"Discovered Catalog Series: {json.dumps(catalog_summary)}"
+    )
+
+    llm_data, err = _call_gemini_json(prompt)
+    used_llm = False
+
+    if llm_data and llm_data.get("treatment_label") and llm_data.get("outcome_label"):
+        used_llm = True
+        treatment_label = str(llm_data["treatment_label"]).strip()
+        outcome_label = str(llm_data["outcome_label"]).strip()
+        confounders = [str(x).strip() for x in llm_data.get("confounders", []) if str(x).strip()][:2] or ["Demographic & Economic Context"]
+        mediators = [str(x).strip() for x in llm_data.get("mediators", []) if str(x).strip()][:2] or ["Family & Household Structure"]
+        raw_bindings = llm_data.get("bindings", {}) if isinstance(llm_data.get("bindings"), dict) else {}
+    else:
+        treatment_label = str(claim.get("treatment", "Treatment")).strip()
+        outcome_label = str(claim.get("outcome", "Outcome")).strip()
+        confounders = ["Macro & Demographic Context"]
+        mediators = ["Household & Social Channel"]
+        raw_bindings = {}
+        if err:
+            claim["grounding_note"] = f"Fallback variable grounding used ({err})"
+
+    # Automatically attach top matching catalog series for labels without explicit bindings
+    def _auto_bind(label: str) -> dict[str, str] | None:
+        toks = set(_extract_keywords(label))
+        if not toks:
+            return None
+        best_score = 0
+        best_item: dict[str, str] | None = None
+        for cand in catalog_candidates:
+            hay = f"{cand.get(\'name\', \'\')} {cand.get(\'query\', \'\')}".lower()
+            score = sum(1 for t in toks if t in hay)
+            if score > best_score:
+                best_score = score
+                best_item = cand
+        if best_item and best_score >= 1:
+            return {"source": best_item["source"], "id": best_item["id"]}
+        return None
+
     used_ids: set[str] = set()
     node_specs: list[dict[str, Any]] = []
 
-    confounders = [str(c) for c in claim.get("confounders", []) if str(c).strip()][:2] or ["Common Cause"]
-    mediators = [str(m) for m in claim.get("mediators", []) if str(m).strip()][:2] or ["Intermediate Channel"]
-    treatment_label = str(claim.get("treatment", "Treatment")).strip()
-    outcome_label = str(claim.get("outcome", "Outcome")).strip()
-    fred_map: dict[str, str] = claim.get("fred_candidates", {}) or {}
+    ordered_items: list[tuple[str, str]] = (
+        [(c, "Confounder") for c in confounders]
+        + [(treatment_label, "Treatment")]
+        + [(m, "Mediator") for m in mediators]
+        + [(outcome_label, "Outcome")]
+    )
 
-    for i, lbl in enumerate(confounders):
+    for idx, (lbl, role) in enumerate(ordered_items):
+        binding = raw_bindings.get(lbl)
+        if not (isinstance(binding, dict) and binding.get("source") and binding.get("id")):
+            binding = _auto_bind(lbl)
+
+        fallback_prefix = {"Confounder": f"Conf_{idx+1}", "Treatment": "Treat", "Mediator": f"Med_{idx+1}", "Outcome": "Outcome"}[role]
         node_specs.append({
-            "id": _slug_node(lbl, f"Conf_{i+1}", used_ids),
+            "id": _slug_node(lbl, fallback_prefix, used_ids),
             "label": lbl,
-            "role": "Confounder",
-            "series_id": str(fred_map.get(lbl, "")).strip(),
+            "role": role,
+            "binding": binding if isinstance(binding, dict) else None,
         })
 
-    node_specs.append({
-        "id": _slug_node(treatment_label, "Treatment", used_ids),
-        "label": treatment_label,
-        "role": "Treatment",
-        "series_id": str(fred_map.get(treatment_label, "")).strip(),
-    })
-
-    for i, lbl in enumerate(mediators):
-        node_specs.append({
-            "id": _slug_node(lbl, f"Med_{i+1}", used_ids),
-            "label": lbl,
-            "role": "Mediator",
-            "series_id": str(fred_map.get(lbl, "")).strip(),
-        })
-
-    node_specs.append({
-        "id": _slug_node(outcome_label, "Outcome", used_ids),
-        "label": outcome_label,
-        "role": "Outcome",
-        "series_id": str(fred_map.get(outcome_label, "")).strip(),
-    })
+    claim["grounded_variables"] = {
+        "treatment": treatment_label,
+        "outcome": outcome_label,
+        "confounders": confounders,
+        "mediators": mediators,
+    }
 
     ind_df = pd.DataFrame([
         {
             "Node": s["id"],
             "Role": s["role"],
-            "Indicator": s["label"],
-            "Initial Candidate": s["series_id"] or "Pending Database Discovery",
+            "Grounded Indicator": s["label"],
+            "Catalog Binding": (
+                f"{s[\'binding\'][\'source\']}: {s[\'binding\'][\'id\']}"
+                if s.get("binding")
+                else "Unbound (Will synthesize if no live match)"
+            ),
             "Lags": "t-1..t-4",
         }
         for s in node_specs
     ])
-    return node_specs, ind_df
+    return node_specs, ind_df, used_llm
 
 
 # ---------------------------------------------------------------------------
-# Step 4: Database Discovery (Route Indicators to Relevant Databases & Series)
+# Step 4: Data Retrieval, Frequency Alignment & Provenance Tracking
 # ---------------------------------------------------------------------------
 def _to_monthly_stationary(s: pd.Series, series_tag: str = "", start_date: str = "2000-01-01") -> pd.Series | None:
     s = s.dropna().sort_index()
@@ -428,165 +679,6 @@ def _fetch_fred_series(series_id: str, start_date: str = "2000-01-01") -> pd.Ser
         return None
 
 
-def _search_fred_candidates(label: str) -> list[str]:
-    keywords = _extract_keywords(label)
-    if not keywords:
-        return []
-    query = " ".join(keywords[:4])
-    candidates: list[str] = []
-
-    fred_key = _get_fred_api_key()
-    if fred_key:
-        try:
-            r = requests.get(
-                "https://api.stlouisfed.org/fred/series/search",
-                params={"search_text": query, "api_key": fred_key, "file_type": "json", "limit": 6},
-                timeout=8,
-            )
-            r.raise_for_status()
-            for item in r.json().get("seriess", []):
-                sid = str(item.get("id", "")).strip()
-                if sid and sid not in candidates:
-                    candidates.append(sid)
-        except Exception:
-            pass
-
-    if not candidates:
-        try:
-            r = requests.get(
-                "https://fred.stlouisfed.org/tags/series",
-                params={"t": query},
-                timeout=8,
-                headers={"User-Agent": "Mozilla/5.0"},
-            )
-            r.raise_for_status()
-            for sid in re.findall(r"/series/([A-Z0-9_]{3,25})", r.text):
-                if not sid.startswith("CATEGORY") and sid not in candidates:
-                    candidates.append(sid)
-        except Exception:
-            pass
-
-    return candidates[:5]
-
-
-def _load_world_bank_indicators() -> list[tuple[str, str]]:
-    global _WB_INDICATOR_CACHE
-    if _WB_INDICATOR_CACHE is not None:
-        return _WB_INDICATOR_CACHE
-    try:
-        r = requests.get(
-            "https://api.worldbank.org/v2/indicator",
-            params={"format": "json", "per_page": 20000},
-            timeout=12,
-        )
-        r.raise_for_status()
-        payload = r.json()
-        if isinstance(payload, list) and len(payload) >= 2 and isinstance(payload[1], list):
-            items: list[tuple[str, str]] = []
-            for row in payload[1]:
-                code = str(row.get("id", "")).strip()
-                name = str(row.get("name", "")).strip()
-                if code and name:
-                    items.append((code, name))
-            _WB_INDICATOR_CACHE = items
-            return items
-    except Exception:
-        pass
-    _WB_INDICATOR_CACHE = []
-    return []
-
-
-def _resolve_wb_country(region: str) -> str:
-    reg = (region or "").strip().upper()
-    mapping = {
-        "US": "USA", "USA": "USA", "UNITED STATES": "USA",
-        "DE": "DEU", "GERMANY": "DEU", "DEUTSCHLAND": "DEU",
-        "UK": "GBR", "UNITED KINGDOM": "GBR",
-        "FR": "FRA", "FRANCE": "FRA",
-        "JP": "JPN", "JAPAN": "JPN",
-        "IN": "IND", "INDIA": "IND",
-        "CN": "CHN", "CHINA": "CHN",
-        "WORLD": "WLD", "GLOBAL": "WLD", "UNSPECIFIED": "WLD",
-    }
-    if reg in mapping:
-        return mapping[reg]
-    if len(reg) == 3 and reg.isalpha():
-        return reg
-    return "WLD"
-
-
-def _discover_wb_candidates(label: str, limit: int = 4) -> list[tuple[str, str]]:
-    tokens = _extract_keywords(label)
-    if not tokens:
-        return []
-    catalog = _load_world_bank_indicators()
-    if not catalog:
-        return []
-    scored: list[tuple[int, str, str]] = []
-    for code, name in catalog:
-        low = name.lower()
-        hits = sum(1 for tok in tokens if tok in low)
-        if hits > 0:
-            score = hits * 10 - len(code)
-            scored.append((score, code, name))
-    scored.sort(reverse=True)
-    return [(code, name) for _, code, name in scored[:limit]]
-
-
-def _fetch_wb_indicator_series(code: str, country: str, start_date: str = "2000-01-01") -> pd.Series | None:
-    try:
-        r = requests.get(
-            f"https://api.worldbank.org/v2/country/{country}/indicator/{code}",
-            params={"format": "json", "per_page": 100},
-            timeout=8,
-        )
-        r.raise_for_status()
-        data = r.json()
-        if not (isinstance(data, list) and len(data) >= 2 and isinstance(data[1], list)):
-            return None
-        pairs: list[tuple[pd.Timestamp, float]] = []
-        for obs in data[1]:
-            val = obs.get("value")
-            yr = str(obs.get("date", "")).strip()
-            if val is not None and yr.isdigit():
-                pairs.append((pd.Timestamp(f"{yr}-12-31"), float(val)))
-        if len(pairs) < 6:
-            return None
-        s = pd.Series([v for _, v in pairs], index=pd.DatetimeIndex([d for d, _ in pairs]))
-        return _to_monthly_stationary(s, series_tag=code, start_date=start_date)
-    except Exception:
-        return None
-
-
-def _discover_eurostat_dataset(label: str) -> str | None:
-    tokens = set(_extract_keywords(label))
-    if not tokens:
-        return None
-    if tokens & {"divorce", "divorces"}:
-        return "demo_ndivind"
-    if tokens & {"marriage", "marriages", "marrying", "union"}:
-        if "age" in tokens:
-            return "demo_nsinagec"
-        return "demo_nind"
-    if tokens & {"fertility", "birth", "births"}:
-        return "demo_fer"
-    if tokens & {"mortality", "death", "deaths"}:
-        return "demo_mor"
-    if tokens & {"population", "demography", "demographic"}:
-        return "demo_ind"
-    return None
-
-
-def _resolve_eurostat_geo(region: str) -> str:
-    reg = (region or "").strip().upper()
-    if reg in _EU_COUNTRIES:
-        return reg
-    for code, name in _EU_COUNTRIES.items():
-        if name.lower() in reg.lower():
-            return code
-    return "EU27_2020"
-
-
 def _fetch_eurostat_series(dataset_code: str, region: str, start_date: str = "2000-01-01") -> pd.Series | None:
     geo = _resolve_eurostat_geo(region)
     try:
@@ -627,76 +719,46 @@ def _fetch_eurostat_series(dataset_code: str, region: str, start_date: str = "20
         return None
 
 
-def discover_databases_for_nodes(
-    node_specs: list[dict[str, Any]],
-    region: str,
-) -> tuple[list[dict[str, Any]], pd.DataFrame]:
-    wb_country = _resolve_wb_country(region)
-    discovery_rows: list[dict[str, str]] = []
-
-    for spec in node_specs:
-        lbl = spec["label"]
-        tokens = set(_extract_keywords(lbl))
-        explicit_fred = str(spec.get("series_id", "")).strip()
-        euro_ds = _discover_eurostat_dataset(lbl)
-        wb_cands = _discover_wb_candidates(lbl, limit=3)
-        fred_cands = [explicit_fred] if explicit_fred else _search_fred_candidates(lbl)
-
-        is_demo = bool(tokens & _DEMOGRAPHIC_KEYWORDS) or bool(euro_ds)
-        is_macro = bool(tokens & _MACRO_KEYWORDS) or bool(explicit_fred)
-
-        ranked_sources: list[str] = []
-        if is_demo:
-            if euro_ds:
-                ranked_sources.append(f"Eurostat ({euro_ds})")
-            if wb_cands:
-                ranked_sources.append(f"World Bank ({wb_cands[0][0]})")
-            if fred_cands:
-                ranked_sources.append(f"FRED ({fred_cands[0]})")
-            ranked_sources.append("OECD Family/Social (Reference)")
-        elif is_macro:
-            if fred_cands:
-                ranked_sources.append(f"FRED ({fred_cands[0]})")
-            if wb_cands:
-                ranked_sources.append(f"World Bank ({wb_cands[0][0]})")
-        else:
-            if wb_cands:
-                ranked_sources.append(f"World Bank ({wb_cands[0][0]})")
-            if fred_cands:
-                ranked_sources.append(f"FRED ({fred_cands[0]})")
-            if euro_ds:
-                ranked_sources.append(f"Eurostat ({euro_ds})")
-
-        if not ranked_sources:
-            ranked_sources.append("None Matched -> Synthetic Modeled")
-
-        spec["discovery"] = {
-            "fred_candidates": fred_cands,
-            "wb_candidates": [c for c, _ in wb_cands],
-            "wb_country": wb_country,
-            "eurostat_dataset": euro_ds,
-            "selected_databases": ranked_sources,
-        }
-
-        discovery_rows.append({
-            "Node": spec["id"],
-            "Indicator": lbl,
-            "Domain Route": "Demographic / Social" if is_demo else ("Macro / Financial" if is_macro else "General Empirical"),
-            "Selected Databases": " -> ".join(ranked_sources),
-            "Candidate IDs": ", ".join(
-                ([f"FRED:{x}" for x in fred_cands[:2]] + [f"WB:{c}" for c, _ in wb_cands[:2]] + ([f"ESTAT:{euro_ds}"] if euro_ds else []))
-            ) or "None",
-        })
-
-    return node_specs, pd.DataFrame(discovery_rows)
+def _fetch_wb_indicator_series(code: str, country: str, start_date: str = "2000-01-01") -> pd.Series | None:
+    try:
+        r = requests.get(
+            f"https://api.worldbank.org/v2/country/{country}/indicator/{code}",
+            params={"format": "json", "per_page": 100},
+            timeout=8,
+        )
+        r.raise_for_status()
+        data = r.json()
+        if not (isinstance(data, list) and len(data) >= 2 and isinstance(data[1], list)):
+            return None
+        pairs: list[tuple[pd.Timestamp, float]] = []
+        for obs in data[1]:
+            val = obs.get("value")
+            yr = str(obs.get("date", "")).strip()
+            if val is not None and yr.isdigit():
+                pairs.append((pd.Timestamp(f"{yr}-12-31"), float(val)))
+        if len(pairs) < 6:
+            return None
+        s = pd.Series([v for _, v in pairs], index=pd.DatetimeIndex([d for d, _ in pairs]))
+        return _to_monthly_stationary(s, series_tag=code, start_date=start_date)
+    except Exception:
+        return None
 
 
-# ---------------------------------------------------------------------------
-# Step 5: Data Retrieval & Provenance Tracking
-# ---------------------------------------------------------------------------
+def _fetch_for_binding(source: str, series_id: str, region: str) -> pd.Series | None:
+    src = (source or "").strip().lower()
+    if "fred" in src:
+        return _fetch_fred_series(series_id)
+    if "eurostat" in src:
+        return _fetch_eurostat_series(series_id, region)
+    if "world bank" in src or src == "wb":
+        return _fetch_wb_indicator_series(series_id, _resolve_wb_country(region))
+    return None
+
+
 def fetch_and_align_data(
     claim: dict[str, Any],
     node_specs: list[dict[str, Any]],
+    catalog_candidates: list[dict[str, str]],
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, str]:
     region_str = str(claim.get("region", "WLD")).strip()
     real_series: dict[str, pd.Series] = {}
@@ -705,39 +767,31 @@ def fetch_and_align_data(
 
     for spec in node_specs:
         lbl = spec["label"]
-        disc = spec.get("discovery", {})
-        fred_cands: list[str] = disc.get("fred_candidates", [])
-        wb_cands: list[str] = disc.get("wb_candidates", [])
-        wb_country: str = disc.get("wb_country", _resolve_wb_country(region_str))
-        euro_ds: str | None = disc.get("eurostat_dataset")
-
+        binding = spec.get("binding")
         fetched: pd.Series | None = None
         matched_source = ""
         matched_status = ""
 
-        for sid in fred_cands:
-            fetched = _fetch_fred_series(sid)
+        if isinstance(binding, dict) and binding.get("source") and binding.get("id"):
+            fetched = _fetch_for_binding(str(binding["source"]), str(binding["id"]), region_str)
             if fetched is not None:
-                matched_status = "REAL (Live FRED)"
-                matched_source = f"FRED ({sid.upper()})"
-                break
+                matched_source = f"{binding[\'source\']} ({binding[\'id\']})"
+                matched_status = f"REAL (Live {binding[\'source\']})"
 
-        if fetched is None and euro_ds:
-            fetched = _fetch_eurostat_series(euro_ds, region_str)
-            if fetched is not None:
-                matched_status = "REAL (Live Eurostat)"
-                matched_source = f"Eurostat ({euro_ds}, {_resolve_eurostat_geo(region_str)})"
-
-        if fetched is None and wb_cands:
-            for wb_code in wb_cands:
-                fetched = _fetch_wb_indicator_series(wb_code, wb_country)
-                if fetched is not None:
-                    matched_status = "REAL (Live World Bank)"
-                    matched_source = f"World Bank ({wb_code}, {wb_country})"
-                    break
+        if fetched is None:
+            toks = set(_extract_keywords(lbl))
+            for cand in catalog_candidates:
+                hay = f"{cand.get(\'name\', \'\')} {cand.get(\'query\', \'\')}".lower()
+                if any(t in hay for t in toks):
+                    fetched = _fetch_for_binding(cand["source"], cand["id"], region_str)
+                    if fetched is not None:
+                        matched_source = f"{cand[\'source\']} ({cand[\'id\']})"
+                        matched_status = f"REAL (Live {cand[\'source\']})"
+                        break
 
         if fetched is not None:
             real_series[spec["id"]] = fetched
+            spec["is_real"] = True
             provenance_rows.append({
                 "Node": spec["id"],
                 "Concept": lbl,
@@ -754,21 +808,20 @@ def fetch_and_align_data(
                 "Lags": "t-1..t-4",
             })
         else:
-            status = "SYNTHETIC / MODELED"
-            tried = ", ".join(disc.get("selected_databases", [])) or "FRED / Eurostat / World Bank"
+            spec["is_real"] = False
             provenance_rows.append({
                 "Node": spec["id"],
                 "Concept": lbl,
                 "Role": spec["role"],
-                "Data Status": status,
-                "Provenance": f"No live series returned from [{tried}]; modeled synthetically",
+                "Data Status": "SYNTHETIC / MODELED",
+                "Provenance": f"No live series returned for \'{lbl}\'; modeled synthetically",
             })
             indicator_rows.append({
                 "Node": spec["id"],
                 "Role": spec["role"],
                 "Indicator": lbl,
                 "Source": "Synthetic Generator",
-                "Data Type": status,
+                "Data Type": "SYNTHETIC / MODELED",
                 "Lags": "t-1..t-4",
             })
 
@@ -790,6 +843,7 @@ def fetch_and_align_data(
             if s_aligned.notna().sum() >= 20:
                 cols_data[nid] = s_aligned.interpolate(limit_direction="both").fillna(0.0).to_numpy(dtype=np.float64)
                 continue
+            spec["is_real"] = False
             for row in provenance_rows:
                 if row["Node"] == nid:
                     row["Data Status"] = "SYNTHETIC / MODELED"
@@ -824,6 +878,47 @@ def fetch_and_align_data(
         f"{syn_count} series are explicitly SYNTHETIC / MODELED."
     )
     return ind_df, ts_df, prov_df, note
+
+
+# ---------------------------------------------------------------------------
+# Step 5: Alignment & Statistical Diagnostics (Overlap, Stationarity, Lead-Lag)
+# ---------------------------------------------------------------------------
+def compute_alignment_diagnostics(
+    ts_df: pd.DataFrame,
+    node_specs: list[dict[str, Any]],
+) -> pd.DataFrame:
+    outcome_id = node_specs[-1]["id"] if node_specs else ts_df.columns[-1]
+    y = ts_df[outcome_id].to_numpy(dtype=np.float64)
+    rows: list[dict[str, Any]] = []
+
+    for spec in node_specs:
+        nid = spec["id"]
+        x = ts_df[nid].to_numpy(dtype=np.float64)
+        mean_val = float(np.mean(x))
+        std_val = float(np.std(x))
+        # Lag-1 autocorrelation as quick persistence/stationarity indicator
+        if len(x) > 2 and std_val > 1e-8:
+            ac1 = float(np.corrcoef(x[:-1], x[1:])[0, 1])
+        else:
+            ac1 = 0.0
+        # Lag-1 correlation of node(t-1) with outcome(t)
+        if len(x) > 2 and std_val > 1e-8 and float(np.std(y)) > 1e-8:
+            lag1_corr = float(np.corrcoef(x[:-1], y[1:])[0, 1])
+        else:
+            lag1_corr = 0.0
+
+        rows.append({
+            "Node": nid,
+            "Role": spec["role"],
+            "Provenance": "REAL" if spec.get("is_real") else "SYNTHETIC / MODELED",
+            "Obs (T)": int(len(x)),
+            "Std Dev": round(std_val, 4),
+            "Lag-1 Autocorrelation": round(ac1 if np.isfinite(ac1) else 0.0, 4),
+            "Lag-1 Corr w/ Outcome": round(lag1_corr if np.isfinite(lag1_corr) else 0.0, 4),
+            "Mean": round(mean_val, 4),
+        })
+
+    return pd.DataFrame(rows)
 
 
 # ---------------------------------------------------------------------------
@@ -886,22 +981,23 @@ def build_causal_graph(node_specs: list[dict[str, Any]]) -> tuple[list[tuple[str
     ]
     for n in node_specs:
         fill = role_colors.get(n["role"], "#F8F9FA")
-        lbl = f'{n["label"]}\\n({n["role"]})'
-        dot_lines.append(f'  {n["id"]} [label="{lbl}", fillcolor="{fill}"];')
+        src_tag = "REAL" if n.get("is_real") else "SYNTHETIC"
+        lbl = f\'{n["label"]}\n({n["role"]} | {src_tag})\'
+        dot_lines.append(f\'  {n["id"]} [label="{lbl}", fillcolor="{fill}"];\')
 
     for u, v, role in edges:
-        style = f' [label="{role}"]'
+        style = f\' [label="{role}"]\'
         if "Mediator" in role:
-            style = f' [label="{role}", penwidth=2.0]'
+            style = f\' [label="{role}", penwidth=2.0]\'
         elif "Direct" in role:
-            style = f' [label="{role}", style=dashed]'
+            style = f\' [label="{role}", style=dashed]\'
         dot_lines.append(f"  {u} -> {v}{style};")
     dot_lines.append("}")
     return edges, "\n".join(dot_lines)
 
 
 # ---------------------------------------------------------------------------
-# Steps 7 & 8: General Temporal GNN (N Nodes) + Feature & Edge XAI
+# Steps 7 & 8: General Temporal GNN (N Nodes) + XAI & Provenance Sensitivity
 # ---------------------------------------------------------------------------
 class TemporalCausalGNN(nn.Module):
     def __init__(
@@ -948,12 +1044,12 @@ def train_gnn_and_explain(
     edges: list[tuple[str, str, str]],
     seq_len: int = 4,
     epochs: int = 120,
-) -> tuple[dict[str, Any], pd.DataFrame, pd.DataFrame]:
+) -> tuple[dict[str, Any], pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     torch.manual_seed(42)
     np.random.seed(42)
 
     node_names = [n["id"] for n in node_specs]
-    label_map = {n["id"]: f'{n["label"]} ({n["role"]}, lags t-1..t-{seq_len})' for n in node_specs}
+    label_map = {n["id"]: f\'{n["label"]} ({n["role"]}, lags t-1..t-{seq_len})\' for n in node_specs}
 
     X_np, y_np = _make_lag_windows(df, node_names, seq_len=seq_len)
     split = max(1, int(len(X_np) * 0.8))
@@ -996,9 +1092,9 @@ def train_gnn_and_explain(
 
     model.eval()
     with torch.no_grad():
-        test_pred = model(X_test_n) * y_std + y_mean
-        rmse = float(torch.sqrt(torch.mean((test_pred - y_test) ** 2)).item())
-        mae = float(torch.mean(torch.abs(test_pred - y_test)).item())
+        base_pred = model(X_test_n) * y_std + y_mean
+        rmse = float(torch.sqrt(torch.mean((base_pred - y_test) ** 2)).item())
+        mae = float(torch.mean(torch.abs(base_pred - y_test)).item())
 
     x_grad = X_test_n.clone().detach().requires_grad_(True)
     out_grad = (model(x_grad) * y_std + y_mean).sum()
@@ -1019,9 +1115,6 @@ def train_gnn_and_explain(
         .set_index("Factor")
     )
 
-    with torch.no_grad():
-        base_pred = model(X_test_n) * y_std + y_mean
-
     edge_records = []
     for u, v, role in edges:
         masked_adj = adj.clone()
@@ -1040,14 +1133,55 @@ def train_gnn_and_explain(
         "Edge Sensitivity (|Δ Pred|)", ascending=False
     )
 
+    # Provenance sensitivity: zero out synthetic non-target inputs to test reliance on synthetic series
+    synth_indices = [
+        i for i, spec in enumerate(node_specs)
+        if not spec.get("is_real") and spec["role"] != "Outcome"
+    ]
+    if synth_indices:
+        x_no_synth = X_test_n.clone()
+        x_no_synth[:, synth_indices, :] = 0.0
+        with torch.no_grad():
+            pred_no_synth = model(x_no_synth) * y_std + y_mean
+        synth_shift = float(torch.mean(torch.abs(base_pred - pred_no_synth)).item())
+        synth_note = f"Zeroing {len(synth_indices)} synthetic non-target node(s) shifts test predictions by |Δ|={synth_shift:.4f}"
+    else:
+        synth_shift = 0.0
+        synth_note = "All non-target nodes are REAL live series (0 synthetic upstream perturbations)"
+
+    # Perturb treatment node by +0.25 std to inspect local treatment sensitivity
+    t_indices = [i for i, spec in enumerate(node_specs) if spec["role"] == "Treatment"]
+    if t_indices:
+        x_t_shock = X_test_n.clone()
+        x_t_shock[:, t_indices, :] += 0.25
+        with torch.no_grad():
+            pred_t_shock = model(x_t_shock) * y_std + y_mean
+        t_shift = float(torch.mean(torch.abs(base_pred - pred_t_shock)).item())
+    else:
+        t_shift = 0.0
+
+    sensitivity_df = pd.DataFrame([
+        {
+            "Check": "Synthetic Upstream Reliance",
+            "Metric": round(synth_shift, 4),
+            "Interpretation": synth_note,
+        },
+        {
+            "Check": "Treatment +0.25σ Perturbation",
+            "Metric": round(t_shift, 4),
+            "Interpretation": "Mean absolute shift in outcome prediction under a +0.25 SD treatment shock",
+        },
+    ])
+
     metrics = {
         "test_rmse": round(rmse, 4),
         "test_mae": round(mae, 4),
         "train_samples": int(len(X_train)),
         "test_samples": int(len(X_test)),
-        "attribution_method": "Gradient x Input & Edge Ablation",
+        "synthetic_reliance": round(synth_shift, 4),
+        "attribution_method": "Gradient x Input, Edge Ablation & Provenance Sensitivity",
     }
-    return metrics, attr_df, edge_xai_df
+    return metrics, attr_df, edge_xai_df, sensitivity_df
 
 
 # ---------------------------------------------------------------------------
@@ -1058,6 +1192,7 @@ def synthesize_explanation(
     node_specs: list[dict[str, Any]],
     attr_df: pd.DataFrame,
     edge_xai_df: pd.DataFrame,
+    sensitivity_df: pd.DataFrame,
     metrics: dict[str, Any],
     data_note: str,
 ) -> tuple[str, bool]:
@@ -1069,15 +1204,21 @@ def synthesize_explanation(
         if match_rows:
             t_score = float(attr_df.loc[match_rows[0], "Attribution Score"])
 
+    sens_summary = "; ".join(
+        f"{r[\'Check\']}: {r[\'Metric\']} ({r[\'Interpretation\']})"
+        for _, r in sensitivity_df.iterrows()
+    )
+
     prompt = (
-        "Summarize these temporal-GNN and XAI findings for the user's question in "
-        "clear, cautious English. Explicitly report data provenance (real vs. synthetic) "
-        "and distinguish graph/predictive sensitivity from causal identification:\n"
-        f"Question: {claim.get('question')}\n"
-        f"Treatment: {claim.get('treatment')} | Outcome: {claim.get('outcome')}\n"
+        "Summarize these temporal-GNN, diagnostics, and XAI findings for the user\'s question in "
+        "clear, cautious English. Explicitly report data provenance (real vs. synthetic), "
+        "synthetic reliance, and distinguish graph/predictive sensitivity from causal identification:\n"
+        f"Question: {claim.get(\'question\')}\n"
+        f"Grounded Variables: {json.dumps(claim.get(\'grounded_variables\', {}))}\n"
         f"Treatment Attribution Score: {t_score}\n"
         f"Most Sensitive Edge: {top_edge}\n"
-        f"Test RMSE: {metrics.get('test_rmse')}\n"
+        f"Sensitivity Checks: {sens_summary}\n"
+        f"Test RMSE: {metrics.get(\'test_rmse\')}\n"
         f"Data Provenance: {data_note}"
     )
     txt, _ = _call_gemini_text(prompt)
@@ -1085,13 +1226,13 @@ def synthesize_explanation(
         return txt, True
 
     summary = (
-        f"For **{claim.get('question')}** (*Treatment:* {claim.get('treatment')} -> "
-        f"*Outcome:* {claim.get('outcome')}), the Temporal GNN reaches a test RMSE of "
-        f"**{metrics['test_rmse']}** (*{metrics['attribution_method']}*). The treatment node "
+        f"For **{claim.get(\'question\')}** (*Treatment:* {claim.get(\'grounded_variables\', {}).get(\'treatment\', claim.get(\'treatment\'))} -> "
+        f"*Outcome:* {claim.get(\'grounded_variables\', {}).get(\'outcome\', claim.get(\'outcome\'))}), the Temporal GNN reaches a test RMSE of "
+        f"**{metrics[\'test_rmse\']}** (*{metrics[\'attribution_method\']}*). The treatment node "
         f"has an attribution score of **{t_score:.4f}**, with highest edge sensitivity along "
-        f"**{top_edge}**.\n\n"
-        f"**Provenance & Causal Caveat:** {data_note} Model attribution reflects predictive "
-        f"and graph-path sensitivity rather than exogenous causal identification."
+        f"**{top_edge}** ({sens_summary}).\n\n"
+        f"**Provenance & Causal Caveat:** {data_note} Predictive attribution and sensitivity checks "
+        f"do not establish exogenous causal identification."
     )
     return summary, False
 
@@ -1107,43 +1248,40 @@ def run_full_causal_workflow(
         if progress_cb:
             progress_cb(step_num, msg)
 
-    log(1, "Step 1/9 — Parsing claim, treatment, outcome, region, and horizon...")
-    claim, llm_used = extract_claim_and_variables(question)
+    log(1, "Step 1/9 — Parsing claim, treatment, outcome, region, and search terms...")
+    claim, llm_parse_used = parse_claim(question)
 
-    log(2, "Step 2/9 — Identifying confounders, treatment, mediators, and outcome...")
-    _ = (claim.get("confounders"), claim.get("mediators"))
+    log(2, "Step 2/9 — Searching FRED, Eurostat, and World Bank catalogs for real series...")
+    catalog_candidates, catalog_df = discover_catalog_candidates(claim)
 
-    log(3, "Step 3/9 — Mapping roles to empirical indicators and proxies...")
-    node_specs, base_indicators_df = build_node_schema(claim)
+    log(3, "Step 3/9 — Selecting variables and roles grounded in discovered catalog series...")
+    node_specs, indicators_df, llm_var_used = select_grounded_variables(claim, catalog_candidates)
 
-    log(4, "Step 4/9 — Discovering relevant databases and candidate series per indicator...")
-    node_specs, discovery_df = discover_databases_for_nodes(
-        node_specs, str(claim.get("region", "WLD"))
-    )
+    log(4, "Step 4/9 — Fetching live series, aligning frequencies, and flagging synthetic series...")
+    _, ts_df, prov_df, data_note = fetch_and_align_data(claim, node_specs, catalog_candidates)
 
-    log(5, "Step 5/9 — Fetching live series and recording data provenance...")
-    indicators_df, ts_df, prov_df, data_note = fetch_and_align_data(claim, node_specs)
-    if indicators_df.empty:
-        indicators_df = base_indicators_df
+    log(5, "Step 5/9 — Running alignment diagnostics (persistence and lag-1 correlation)...")
+    diagnostics_df = compute_alignment_diagnostics(ts_df, node_specs)
 
     log(6, "Step 6/9 — Constructing causal DAG and validating acyclicity...")
     edges, dot_graph = build_causal_graph(node_specs)
 
-    log(7, "Step 7/9 — Training Temporal Causal GNN across graph nodes...")
-    log(8, "Step 8/9 — Computing feature attribution and edge-ablation sensitivity...")
-    metrics, attr_df, edge_xai_df = train_gnn_and_explain(ts_df, node_specs, edges)
+    log(7, "Step 7/9 — Training Temporal Causal GNN across all graph nodes...")
+    log(8, "Step 8/9 — Computing XAI attribution, edge ablation, and provenance sensitivity...")
+    metrics, attr_df, edge_xai_df, sensitivity_df = train_gnn_and_explain(ts_df, node_specs, edges)
 
     log(9, "Step 9/9 — Synthesizing verdict, provenance note, and causal caveats...")
-    summary, llm_sum = synthesize_explanation(
-        claim, node_specs, attr_df, edge_xai_df, metrics, data_note
+    summary, llm_sum_used = synthesize_explanation(
+        claim, node_specs, attr_df, edge_xai_df, sensitivity_df, metrics, data_note
     )
 
     return WorkflowResult(
         claim=claim,
+        catalog_df=catalog_df,
         indicators=indicators_df,
-        discovery_df=discovery_df,
         timeseries=ts_df,
         provenance_df=prov_df,
+        diagnostics_df=diagnostics_df,
         dot_graph=dot_graph,
         step_graph_dot=build_pipeline_stepper_dot(active_step=9),
         graph_edges=edges,
@@ -1151,7 +1289,8 @@ def run_full_causal_workflow(
         metrics=metrics,
         shap_df=attr_df,
         edge_xai_df=edge_xai_df,
+        sensitivity_df=sensitivity_df,
         summary=summary,
         data_source_note=data_note,
-        llm_used=llm_used or llm_sum,
+        llm_used=llm_parse_used or llm_var_used or llm_sum_used,
     )
