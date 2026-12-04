@@ -4,6 +4,7 @@ import json
 import os
 import re
 from dataclasses import dataclass
+from io import StringIO
 from typing import Any, Callable
 
 import numpy as np
@@ -15,14 +16,14 @@ import torch.nn as nn
 
 STEP_DEFINITIONS: list[tuple[int, str, str]] = [
     (1, "Claim Parsing", "Extract treatment, outcome, region, horizon & search terms"),
-    (2, "Catalog Discovery", "Search FRED, Eurostat & World Bank catalogs for real series"),
+    (2, "Catalog Discovery", "Search FRED, Eurostat, World Bank & OWID catalogs for real series"),
     (3, "Grounded Variables", "Select roles & indicators anchored in discovered data/proxies"),
-    (4, "Data & Provenance", "Fetch live series across candidate regions & flag synthetic series"),
+    (4, "Data & Provenance", "Fetch live series on a single consistent cohort & flag mismatches/synthetic"),
     (5, "Alignment Diagnostics", "Check sample overlap, stationarity & linear lead-lag baselines"),
     (6, "Causal DAG", "Build directed graph & validate acyclicity"),
     (7, "Temporal GNN", "Train time-aware PyTorch GNN on N nodes"),
     (8, "XAI & Sensitivity", "Compute node/edge attribution & real-vs-synthetic sensitivity"),
-    (9, "Synthesis", "Scope verdict to available regions/attributes & causal caveats"),
+    (9, "Synthesis", "Scope verdict to available cohort region/attributes & causal caveats"),
 ]
 
 _WB_INDICATOR_CACHE: list[tuple[str, str]] | None = None
@@ -45,6 +46,19 @@ _EU_COUNTRIES: dict[str, str] = {
     "SK": "Slovakia", "SI": "Slovenia", "ES": "Spain", "SE": "Sweden",
     "EU": "European Union", "EU27": "European Union", "EURO": "Euro area",
 }
+
+_OWID_CATALOG: list[tuple[str, str, set[str]]] = [
+    ("life-expectancy", "Life expectancy at birth (Our World in Data)", {"life", "expectancy", "mortality", "longevity", "health"}),
+    ("child-mortality-igme", "Child mortality rate (Our World in Data)", {"child", "mortality", "infant", "death", "health"}),
+    ("fertility-rate", "Fertility rate — children per woman (Our World in Data)", {"fertility", "birth", "births", "population", "demography"}),
+    ("population-growth-rates", "Population growth rate (Our World in Data)", {"population", "growth", "demography", "demographic"}),
+    ("share-of-population-urban", "Urban population share (Our World in Data)", {"urban", "urbanization", "city", "cities", "population"}),
+    ("gdp-per-capita-worldbank", "GDP per capita (Our World in Data)", {"gdp", "income", "economy", "economic", "growth"}),
+    ("unemployment-rate", "Unemployment rate (Our World in Data)", {"unemployment", "employment", "labor", "labour", "jobs"}),
+    ("co2-per-capita", "CO2 emissions per capita (Our World in Data)", {"co2", "carbon", "emissions", "climate", "energy"}),
+    ("share-of-electricity-renewables", "Share of electricity from renewables (Our World in Data)", {"renewable", "renewables", "electricity", "energy", "power"}),
+    ("human-rights-index-vdem", "Human rights / democratic index (Our World in Data)", {"rights", "democracy", "governance", "institutions", "freedom"}),
+]
 
 
 @dataclass
@@ -305,7 +319,7 @@ def parse_claim(question: str) -> tuple[dict[str, Any], bool]:
 
 
 # ---------------------------------------------------------------------------
-# Step 2: Catalog Discovery (Search FRED, Eurostat & World Bank Right After Step 1)
+# Step 2: Catalog Discovery (FRED, Eurostat, World Bank & OWID)
 # ---------------------------------------------------------------------------
 def _load_world_bank_indicators() -> list[tuple[str, str]]:
     global _WB_INDICATOR_CACHE
@@ -449,6 +463,23 @@ def _search_eurostat_catalog(query: str) -> list[dict[str, str]]:
     return dedup[:3]
 
 
+def _search_owid_catalog(query: str, limit: int = 2) -> list[dict[str, str]]:
+    tokens = set(_extract_keywords(query))
+    if not tokens:
+        return []
+    scored: list[tuple[int, str, str]] = []
+    for slug, title, kw in _OWID_CATALOG:
+        slug_tokens = set(slug.split("-"))
+        hits = len(tokens & kw) + len(tokens & slug_tokens)
+        if hits > 0:
+            scored.append((hits, slug, title))
+    scored.sort(reverse=True)
+    return [
+        {"source": "OWID", "id": slug, "name": title}
+        for _, slug, title in scored[:limit]
+    ]
+
+
 def discover_catalog_candidates(claim: dict[str, Any]) -> tuple[list[dict[str, str]], pd.DataFrame]:
     terms_raw = claim.get("search_terms", [])
     seed_queries: list[str] = [
@@ -473,6 +504,7 @@ def discover_catalog_candidates(claim: dict[str, Any]) -> tuple[list[dict[str, s
         q_hits.extend(_search_eurostat_catalog(q))
         q_hits.extend(_search_wb_catalog(q, limit=3))
         q_hits.extend(_search_fred_catalog(q, limit=3))
+        q_hits.extend(_search_owid_catalog(q, limit=2))
 
         for item in q_hits:
             key = (item["source"], item["id"])
@@ -517,14 +549,14 @@ def select_grounded_variables(
 
     prompt = (
         "Given the user's causal question and the real catalog series discovered across FRED, "
-        "Eurostat, and World Bank, select a causal variable set grounded in real catalog "
+        "Eurostat, World Bank, and OWID, select a causal variable set grounded in real catalog "
         "series whenever relevant, while preserving the user's intended treatment and outcome.\n"
         "Return strictly valid JSON with:\n"
         "- 'treatment_label': concise label for treatment\n"
         "- 'outcome_label': concise label for outcome\n"
         "- 'confounders': list of 1 to 2 concise labels (prefer real catalog indicators if applicable)\n"
         "- 'mediators': list of 1 to 2 concise labels\n"
-        "- 'bindings': dict mapping any selected label to an object {'source': 'FRED'|'Eurostat'|'World Bank', 'id': '<series_or_dataset_id>'} ONLY when it matches that concept\n"
+        "- 'bindings': dict mapping any selected label to an object {'source': 'FRED'|'Eurostat'|'World Bank'|'OWID', 'id': '<series_or_dataset_id_or_slug>'} ONLY when it matches that concept\n"
         f"Question: {claim.get('question')}\n"
         f"Treatment: {claim.get('treatment')} | Outcome: {claim.get('outcome')} | Region: {claim.get('region')}\n"
         f"Discovered Catalog Series: {json.dumps(catalog_summary)}"
@@ -613,7 +645,7 @@ def select_grounded_variables(
 
 
 # ---------------------------------------------------------------------------
-# Step 4: Data Retrieval Across Candidate Regions & Provenance Tracking
+# Step 4: Cohort-Consistent Data Retrieval & Provenance Tracking
 # ---------------------------------------------------------------------------
 def _to_monthly_stationary(s: pd.Series, series_tag: str = "", start_date: str = "2000-01-01") -> pd.Series | None:
     s = s.dropna().sort_index()
@@ -767,30 +799,198 @@ def _fetch_wb_series_with_country(
     return None
 
 
+def _resolve_owid_entities(region: str) -> list[str]:
+    reg = (region or "").strip().upper()
+    mapping = {
+        "US": ["United States", "World"],
+        "USA": ["United States", "World"],
+        "UNITED STATES": ["United States", "World"],
+        "DE": ["Germany", "World"],
+        "DEU": ["Germany", "World"],
+        "GERMANY": ["Germany", "World"],
+        "UK": ["United Kingdom", "World"],
+        "GBR": ["United Kingdom", "World"],
+        "FR": ["France", "World"],
+        "FRA": ["France", "World"],
+        "EU": ["European Union (27)", "Germany", "World"],
+        "EU27": ["European Union (27)", "Germany", "World"],
+        "EU27_2020": ["European Union (27)", "Germany", "World"],
+        "WLD": ["World", "United States", "Germany"],
+        "WORLD": ["World", "United States", "Germany"],
+    }
+    if reg in mapping:
+        return mapping[reg]
+    return [region.strip() or "World", "World"]
+
+
+def _fetch_owid_series_with_entity(
+    slug: str,
+    region: str,
+    start_date: str = "2000-01-01",
+) -> tuple[str, pd.Series] | None:
+    clean_slug = re.sub(r"[^a-z0-9\-_]", "", slug.lower().strip())
+    if not clean_slug:
+        return None
+    url = f"https://ourworldindata.org/grapher/{clean_slug}.csv?v=1&csvType=full&useColumnShortNames=true"
+    try:
+        r = requests.get(
+            url,
+            timeout=10,
+            headers={"User-Agent": "causacheck/1.0"},
+        )
+        r.raise_for_status()
+        df_csv = pd.read_csv(StringIO(r.text))
+        if df_csv.empty or "Year" not in df_csv.columns or "Entity" not in df_csv.columns:
+            return None
+        num_cols = [c for c in df_csv.columns if c not in {"Entity", "Code", "Year"}]
+        if not num_cols:
+            return None
+        val_col = num_cols[0]
+        for ent in _resolve_owid_entities(region):
+            sub = df_csv[df_csv["Entity"].astype(str).str.lower() == ent.lower()].copy()
+            if sub.empty:
+                continue
+            sub["Year"] = pd.to_numeric(sub["Year"], errors="coerce")
+            sub[val_col] = pd.to_numeric(sub[val_col], errors="coerce")
+            sub = sub.dropna(subset=["Year", val_col])
+            if len(sub) < 6:
+                continue
+            idx = pd.to_datetime(sub["Year"].astype(int).astype(str) + "-12-31")
+            s = pd.Series(sub[val_col].to_numpy(dtype=np.float64), index=idx)
+            aligned = _to_monthly_stationary(s, series_tag=f"{clean_slug}_{val_col}", start_date=start_date)
+            if aligned is not None:
+                return ent, aligned
+    except Exception:
+        return None
+    return None
+
+
 def _fetch_for_binding(
     source: str,
     series_id: str,
     region: str,
-) -> tuple[str, str, pd.Series] | None:
+) -> tuple[str, str, str, pd.Series] | None:
+    """
+    Returns: (source_key, region_used, source_label, series)
+    """
     src = (source or "").strip().lower()
     if "fred" in src:
         s = _fetch_fred_series(series_id)
         if s is not None:
-            return f"FRED ({series_id.upper()})", "US / Global FRED", s
+            return "FRED", "FRED_SERIES", f"FRED ({series_id.upper()})", s
         return None
     if "eurostat" in src:
         res = _fetch_eurostat_series_with_geo(series_id, region)
         if res is not None:
             geo_used, s = res
-            return f"Eurostat ({series_id}, {geo_used})", geo_used, s
+            return "Eurostat", geo_used, f"Eurostat ({series_id}, {geo_used})", s
         return None
     if "world bank" in src or src == "wb":
         res = _fetch_wb_series_with_country(series_id, region)
         if res is not None:
             ctry_used, s = res
-            return f"World Bank ({series_id}, {ctry_used})", ctry_used, s
+            return "World Bank", ctry_used, f"World Bank ({series_id}, {ctry_used})", s
+        return None
+    if "owid" in src or "our world in data" in src:
+        res = _fetch_owid_series_with_entity(series_id, region)
+        if res is not None:
+            ent_used, s = res
+            return "OWID", ent_used, f"OWID ({series_id}, {ent_used})", s
         return None
     return None
+
+
+def _proactive_same_cohort_candidates(
+    missing_specs: list[dict[str, Any]],
+    cohort_source: str,
+    cohort_region: str,
+    catalog_candidates: list[dict[str, str]],
+) -> dict[str, tuple[str, str, str, pd.Series]]:
+    """
+    When default bindings miss indicators, proactively probes additional series
+    ONLY within the same (cohort_source, cohort_region) so columns are never
+    stitched across incompatible databases or mismatched regions.
+    """
+    recovered: dict[str, tuple[str, str, str, pd.Series]] = {}
+    if not cohort_source or cohort_source == "None":
+        return recovered
+
+    for spec in missing_specs:
+        nid = spec["id"]
+        toks = set(_extract_keywords(spec.get("label", "")))
+        if not toks:
+            continue
+
+        scored: list[tuple[int, dict[str, str]]] = []
+        for cand in catalog_candidates:
+            if cand.get("source") != cohort_source:
+                continue
+            hay = f"{cand.get('name', '')} {cand.get('query', '')}".lower()
+            score = sum(1 for t in toks if t in hay)
+            if score > 0:
+                scored.append((score, cand))
+        scored.sort(key=lambda x: x[0], reverse=True)
+
+        for _, cand in scored[:2]:
+            pack = _fetch_for_binding(cand["source"], cand["id"], cohort_region)
+            if pack is not None:
+                src_k, reg_u, src_lbl, s_val = pack
+                if (src_k, reg_u) == (cohort_source, cohort_region):
+                    recovered[nid] = (src_k, reg_u, f"Proactive {src_lbl}", s_val)
+                    break
+
+    return recovered
+
+
+def _enforce_single_cohort(
+    node_specs: list[dict[str, Any]],
+    fetched_map: dict[str, tuple[str, str, str, pd.Series]],
+    preferred_region: str,
+) -> tuple[dict[str, pd.Series], str, str, list[str]]:
+    """
+    Selects a single dominant (source_key, region_used) empirical cohort so columns
+    aren't blended across different databases or mismatched regions/entities.
+    """
+    if not fetched_map:
+        return {}, "None", "None", []
+
+    counts: dict[tuple[str, str], int] = {}
+    for src_k, reg_u, _, _ in fetched_map.values():
+        counts[(src_k, reg_u)] = counts.get((src_k, reg_u), 0) + 1
+
+    pref_low = (preferred_region or "").strip().lower()
+    best_cohort = max(
+        counts.keys(),
+        key=lambda k: (
+            1 if (pref_low and (pref_low in k[1].lower() or k[1].lower() in pref_low)) else 0,
+            counts[k],
+        ),
+    )
+    dom_src, dom_reg = best_cohort
+    cohort_label = f"{dom_src} ({dom_reg})"
+
+    accepted: dict[str, pd.Series] = {}
+    excluded_notes: list[str] = []
+
+    for spec in node_specs:
+        nid = spec["id"]
+        if nid not in fetched_map:
+            continue
+        src_k, reg_u, src_lbl, s_val = fetched_map[nid]
+        if (src_k, reg_u) == best_cohort:
+            accepted[nid] = s_val
+            spec["is_real"] = True
+            spec["effective_region"] = reg_u
+            spec["cohort_note"] = f"In cohort: {src_lbl}"
+        else:
+            spec["is_real"] = False
+            spec["effective_region"] = f"ExcludedMismatch({src_k}:{reg_u})"
+            spec["cohort_note"] = (
+                f"Excluded cross-cohort series {src_lbl} to preserve single cohort {cohort_label}"
+            )
+            excluded_notes.append(f"{spec['label']} [{src_lbl}]")
+
+    return accepted, dom_src, dom_reg, excluded_notes
 
 
 def fetch_and_align_data(
@@ -799,70 +999,90 @@ def fetch_and_align_data(
     catalog_candidates: list[dict[str, str]],
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, str, dict[str, Any]]:
     region_str = str(claim.get("region", "WLD")).strip()
-    real_series: dict[str, pd.Series] = {}
-    provenance_rows: list[dict[str, str]] = []
-    indicator_rows: list[dict[str, str]] = []
-    observed_regions: list[str] = []
-    available_attributes: list[str] = []
-    synthetic_attributes: list[str] = []
+    fetched_map: dict[str, tuple[str, str, str, pd.Series]] = {}
 
     for spec in node_specs:
         lbl = spec["label"]
         binding = spec.get("binding")
-        fetched_pack: tuple[str, str, pd.Series] | None = None
+        pack: tuple[str, str, str, pd.Series] | None = None
 
         if isinstance(binding, dict) and binding.get("source") and binding.get("id"):
-            fetched_pack = _fetch_for_binding(str(binding["source"]), str(binding["id"]), region_str)
+            pack = _fetch_for_binding(str(binding["source"]), str(binding["id"]), region_str)
 
-        if fetched_pack is None:
+        if pack is None:
             toks = set(_extract_keywords(lbl))
             for cand in catalog_candidates:
                 hay = f"{cand.get('name', '')} {cand.get('query', '')}".lower()
                 if any(t in hay for t in toks):
-                    fetched_pack = _fetch_for_binding(cand["source"], cand["id"], region_str)
-                    if fetched_pack is not None:
+                    pack = _fetch_for_binding(cand["source"], cand["id"], region_str)
+                    if pack is not None:
                         break
 
-        if fetched_pack is not None:
-            matched_source, eff_region, fetched = fetched_pack
-            matched_status = f"REAL (Live {matched_source.split(chr(40))[0].strip()})"
-            real_series[spec["id"]] = fetched
-            spec["is_real"] = True
-            spec["effective_region"] = eff_region
-            if eff_region not in observed_regions:
-                observed_regions.append(eff_region)
+        if pack is not None:
+            fetched_map[spec["id"]] = pack
+
+    accepted_series, cohort_src, cohort_reg, excluded_notes = _enforce_single_cohort(
+        node_specs, fetched_map, region_str
+    )
+
+    missing_specs = [s for s in node_specs if s["id"] not in accepted_series]
+    if missing_specs and cohort_src != "None":
+        proactive_hits = _proactive_same_cohort_candidates(
+            missing_specs, cohort_src, cohort_reg, catalog_candidates
+        )
+        for nid, (src_k, reg_u, src_lbl, s_val) in proactive_hits.items():
+            accepted_series[nid] = s_val
+            for s in node_specs:
+                if s["id"] == nid:
+                    s["is_real"] = True
+                    s["effective_region"] = reg_u
+                    s["cohort_note"] = f"Proactive same-cohort match: {src_lbl}"
+
+    provenance_rows: list[dict[str, str]] = []
+    indicator_rows: list[dict[str, str]] = []
+    available_attributes: list[str] = []
+    synthetic_attributes: list[str] = []
+
+    for spec in node_specs:
+        nid = spec["id"]
+        lbl = spec["label"]
+        if nid in accepted_series:
+            s_val = accepted_series[nid]
+            src_info = spec.get("cohort_note", f"{cohort_src} ({cohort_reg})")
+            status = f"REAL ({cohort_src} | {cohort_reg})"
             available_attributes.append(f"{lbl} [{spec['role']}]")
             provenance_rows.append({
-                "Node": spec["id"],
+                "Node": nid,
                 "Concept": lbl,
                 "Role": spec["role"],
-                "Effective Region": eff_region,
-                "Data Status": matched_status,
-                "Provenance": f"Fetched {len(fetched)} monthly-aligned obs from {matched_source}",
+                "Cohort Region": cohort_reg,
+                "Data Status": status,
+                "Provenance": f"{len(s_val)} monthly-aligned obs; {src_info}",
             })
             indicator_rows.append({
-                "Node": spec["id"],
+                "Node": nid,
                 "Role": spec["role"],
                 "Indicator": lbl,
-                "Region": eff_region,
-                "Source": matched_source,
-                "Data Type": matched_status,
+                "Region": cohort_reg,
+                "Source": src_info,
+                "Data Type": status,
                 "Lags": "t-1..t-4",
             })
         else:
             spec["is_real"] = False
             spec["effective_region"] = "Modeled"
+            reason = spec.get("cohort_note") or f"No same-cohort live series for '{lbl}'; modeled synthetically"
             synthetic_attributes.append(f"{lbl} [{spec['role']}]")
             provenance_rows.append({
-                "Node": spec["id"],
+                "Node": nid,
                 "Concept": lbl,
                 "Role": spec["role"],
-                "Effective Region": "Modeled",
+                "Cohort Region": "Modeled",
                 "Data Status": "SYNTHETIC / MODELED",
-                "Provenance": f"No live series returned for '{lbl}'; modeled synthetically",
+                "Provenance": reason,
             })
             indicator_rows.append({
-                "Node": spec["id"],
+                "Node": nid,
                 "Role": spec["role"],
                 "Indicator": lbl,
                 "Region": "Modeled",
@@ -871,8 +1091,8 @@ def fetch_and_align_data(
                 "Lags": "t-1..t-4",
             })
 
-    if real_series:
-        base_df = pd.DataFrame(real_series).dropna(how="all").sort_index()
+    if accepted_series:
+        base_df = pd.DataFrame(accepted_series).dropna(how="all").sort_index()
         if len(base_df) < 36:
             base_df = base_df.reindex(pd.date_range("2000-01-31", periods=240, freq="ME"))
     else:
@@ -884,8 +1104,8 @@ def fetch_and_align_data(
 
     for spec in node_specs:
         nid = spec["id"]
-        if nid in real_series:
-            s_aligned = real_series[nid].reindex(base_df.index)
+        if nid in accepted_series:
+            s_aligned = accepted_series[nid].reindex(base_df.index)
             if s_aligned.notna().sum() >= 20:
                 cols_data[nid] = s_aligned.interpolate(limit_direction="both").fillna(0.0).to_numpy(dtype=np.float64)
                 continue
@@ -898,8 +1118,8 @@ def fetch_and_align_data(
             for row in provenance_rows:
                 if row["Node"] == nid:
                     row["Data Status"] = "SYNTHETIC / MODELED"
-                    row["Effective Region"] = "Modeled"
-                    row["Provenance"] = "Insufficient overlapping live observations; modeled synthetically"
+                    row["Cohort Region"] = "Modeled"
+                    row["Provenance"] = "Insufficient overlapping cohort observations; modeled synthetically"
             for row in indicator_rows:
                 if row["Node"] == nid:
                     row["Data Type"] = "SYNTHETIC / MODELED"
@@ -926,15 +1146,19 @@ def fetch_and_align_data(
 
     real_count = sum(1 for r in provenance_rows if r["Data Status"].startswith("REAL"))
     syn_count = len(provenance_rows) - real_count
+    cohort_str = f"{cohort_src} ({cohort_reg})" if cohort_src != "None" else "None (Modeled Only)"
+    excl_suffix = f" Excluded cross-cohort series: {', '.join(excluded_notes)}." if excluded_notes else ""
     note = (
-        f"{real_count} of {len(provenance_rows)} series use REAL live data; "
-        f"{syn_count} series are explicitly SYNTHETIC / MODELED."
+        f"Cohort: {cohort_str}. {real_count} of {len(provenance_rows)} series use REAL same-cohort data; "
+        f"{syn_count} series are SYNTHETIC / MODELED.{excl_suffix}"
     )
     scope_summary = {
         "requested_region": region_str or "WLD",
-        "available_regions": observed_regions or ["None (Modeled Only)"],
+        "cohort": cohort_str,
+        "available_regions": [cohort_reg] if cohort_src != "None" else ["None (Modeled Only)"],
         "available_attributes": available_attributes,
         "synthetic_attributes": synthetic_attributes,
+        "excluded_cross_cohort": excluded_notes,
     }
     return ind_df, ts_df, prov_df, note, scope_summary
 
@@ -967,7 +1191,7 @@ def compute_alignment_diagnostics(
         rows.append({
             "Node": nid,
             "Role": spec["role"],
-            "Region": spec.get("effective_region", "Modeled"),
+            "Cohort Region": spec.get("effective_region", "Modeled"),
             "Provenance": "REAL" if spec.get("is_real") else "SYNTHETIC / MODELED",
             "Obs (T)": int(len(x)),
             "Std Dev": round(std_val, 4),
@@ -1204,7 +1428,7 @@ def train_gnn_and_explain(
         synth_note = f"Zeroing {len(synth_indices)} synthetic non-target node(s) shifts test predictions by |Δ|={synth_shift:.4f}"
     else:
         synth_shift = 0.0
-        synth_note = "All non-target nodes are REAL live series (0 synthetic upstream perturbations)"
+        synth_note = "All non-target nodes are REAL same-cohort series (0 synthetic upstream perturbations)"
 
     t_indices = [i for i, spec in enumerate(node_specs) if spec["role"] == "Treatment"]
     if t_indices:
@@ -1261,9 +1485,12 @@ def synthesize_explanation(
         if match_rows:
             t_score = float(attr_df.loc[match_rows[0], "Attribution Score"])
 
+    cohort_str = scope_summary.get("cohort", "None")
     avail_regions = ", ".join(scope_summary.get("available_regions", []))
     avail_attrs = ", ".join(scope_summary.get("available_attributes", [])) or "None"
     synth_attrs = ", ".join(scope_summary.get("synthetic_attributes", [])) or "None"
+    excl_list = scope_summary.get("excluded_cross_cohort", [])
+    excl_str = ", ".join(excl_list) if excl_list else "None"
 
     sens_summary = "; ".join(
         f"{r['Check']}: {r['Metric']} ({r['Interpretation']})"
@@ -1272,12 +1499,14 @@ def synthesize_explanation(
 
     prompt = (
         "Summarize these findings in clear, cautious English while strictly bounding the empirical "
-        "claim to the regions and attributes where live data is actually available. "
-        "Do not generalize beyond available regions or treat synthetic/modeled attributes as observed facts.\n"
+        "claim to the single consistent cohort, region, and attributes where live data is available. "
+        "Never mix columns from different databases or regions as if they were one cohort, and do not "
+        "treat synthetic/modeled attributes as observed facts.\n"
         f"Question: {claim.get('question')}\n"
-        f"Requested Region: {scope_summary.get('requested_region')} | Available Data Regions: {avail_regions}\n"
-        f"Available REAL Attributes: {avail_attrs}\n"
+        f"Requested Region: {scope_summary.get('requested_region')} | Locked Cohort: {cohort_str} | Available Regions: {avail_regions}\n"
+        f"Available Same-Cohort REAL Attributes: {avail_attrs}\n"
         f"SYNTHETIC / MODELED Attributes: {synth_attrs}\n"
+        f"Excluded Cross-Cohort Series: {excl_str}\n"
         f"Treatment Attribution Score: {t_score} | Most Sensitive Edge: {top_edge} | Test RMSE: {metrics.get('test_rmse')}\n"
         f"Sensitivity Checks: {sens_summary}\n"
         f"Data Provenance: {data_note}"
@@ -1287,10 +1516,10 @@ def synthesize_explanation(
         return txt, True
 
     summary = (
-        f"For **{claim.get('question')}**, empirical scope is bounded to available live regions "
-        f"(**{avail_regions}**, requested: *{scope_summary.get('requested_region')}*) and observed "
-        f"attributes (**{avail_attrs}**). Unobserved or modeled attributes (**{synth_attrs}**) "
-        f"are synthetic placeholders.\n\n"
+        f"For **{claim.get('question')}**, empirical scope is locked to cohort **{cohort_str}** "
+        f"(available region(s): **{avail_regions}**, requested: *{scope_summary.get('requested_region')}*) "
+        f"and observed same-cohort attributes (**{avail_attrs}**). Unobserved or modeled attributes "
+        f"(**{synth_attrs}**) are synthetic placeholders; cross-cohort series excluded: **{excl_str}**.\n\n"
         f"In the Temporal GNN (test RMSE **{metrics['test_rmse']}**), treatment attribution is "
         f"**{t_score:.4f}** and highest edge sensitivity is **{top_edge}** ({sens_summary}). "
         f"{data_note} Predictive sensitivity does not establish exogenous causal identification."
@@ -1312,13 +1541,13 @@ def run_full_causal_workflow(
     log(1, "Step 1/9 — Parsing claim, treatment, outcome, region, and search terms...")
     claim, llm_parse_used = parse_claim(question)
 
-    log(2, "Step 2/9 — Searching FRED, Eurostat, and World Bank catalogs for real series...")
+    log(2, "Step 2/9 — Searching FRED, Eurostat, World Bank, and OWID catalogs for real series...")
     catalog_candidates, catalog_df = discover_catalog_candidates(claim)
 
     log(3, "Step 3/9 — Selecting variables and roles grounded in discovered catalog series...")
     node_specs, indicators_df, llm_var_used = select_grounded_variables(claim, catalog_candidates)
 
-    log(4, "Step 4/9 — Fetching live series across candidate regions and flagging synthetic series...")
+    log(4, "Step 4/9 — Locking single cohort, probing same-cohort gaps, and flagging synthetic series...")
     _, ts_df, prov_df, data_note, scope_summary = fetch_and_align_data(
         claim, node_specs, catalog_candidates
     )
