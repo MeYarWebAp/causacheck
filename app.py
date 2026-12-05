@@ -231,6 +231,13 @@ if isinstance(res, WorkflowResult):
     st.subheader("Simple-Language Explanation of SHAP & Graph Explainer (XAI)")
     st.markdown(res.summary)
 
+    if res.metrics:
+        m_cols = st.columns(4)
+        m_cols[0].metric("Test RMSE", str(res.metrics.get("test_rmse", "—")))
+        m_cols[1].metric("Test MAE", str(res.metrics.get("test_mae", "—")))
+        m_cols[2].metric("Lag Window", str(res.metrics.get("seq_len", "—")))
+        m_cols[3].metric("Test Samples", str(res.metrics.get("test_samples", "—")))
+
     st.subheader("Available-Data DAG Used in Temporal GNN")
     st.graphviz_chart(res.dot_graph)
 
@@ -247,4 +254,5 @@ if isinstance(res, WorkflowResult):
     with st.expander("Diagnostics, Provenance & Aligned Data"):
         st.dataframe(res.provenance_df, use_container_width=True)
         st.dataframe(res.diagnostics_df, use_container_width=True)
-        st.line_chart(res.timeseries)
+        if not res.timeseries.empty:
+            st.line_chart(res.timeseries)
