@@ -36,6 +36,7 @@ run_gnn_xai_and_translation = _pipe.run_gnn_xai_and_translation
 get_last_llm_error = getattr(_pipe, "get_last_llm_error", lambda: None)
 set_runtime_llm_config = getattr(_pipe, "set_runtime_llm_config", lambda **_: None)
 clear_llm_caches = getattr(_pipe, "clear_llm_caches", lambda: None)
+_get_secret_or_env = getattr(_pipe, "_get_secret_or_env", lambda _k: None)
 
 
 @st.cache_resource(show_spinner=False)
@@ -57,12 +58,15 @@ st.set_page_config(
     layout="wide",
 )
 
+default_groq_model = _get_secret_or_env("GROQ_MODEL") or "openai/gpt-oss-20b"
+
 with st.sidebar:
     st.header("LLM Engine Settings")
     provider_choice = st.selectbox(
         "Provider",
-        options=["ollama", "auto", "gemini", "fallback"],
+        options=["groq", "ollama", "auto", "gemini", "fallback"],
         format_func=lambda x: {
+            "groq": "Groq API",
             "ollama": "Ollama (Local — Free)",
             "auto": "Auto (Ollama -> Gemini -> Fallback)",
             "gemini": "Gemini API",
@@ -70,6 +74,12 @@ with st.sidebar:
         }.get(x, x),
         index=0,
         key="llm_provider_select",
+    )
+    groq_model_input = st.text_input(
+        "Groq Model",
+        value=default_groq_model,
+        help="Groq chat model ID (e.g., openai/gpt-oss-20b, openai/gpt-oss-120b, qwen/qwen3.8-27b)",
+        key="groq_model_input",
     )
     ollama_model_input = st.text_input(
         "Ollama Model",
@@ -81,7 +91,11 @@ with st.sidebar:
         clear_llm_caches()
         st.success("Cleared cached LLM outputs.")
 
-set_runtime_llm_config(provider=provider_choice, ollama_model=ollama_model_input)
+set_runtime_llm_config(
+    provider=provider_choice,
+    ollama_model=ollama_model_input,
+    groq_model=groq_model_input,
+)
 
 st.title("causacheck")
 st.caption(
