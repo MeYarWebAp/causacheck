@@ -89,6 +89,23 @@ class ProxyAvailabilityReport:
 
 
 @dataclass
+class GNNTrainingReport:
+    avail_report: ProxyAvailabilityReport
+    sub_ts: pd.DataFrame
+    diagnostics_df: pd.DataFrame
+    edges: list[tuple[str, str, str]]
+    dot_graph: str
+    node_ids: list[str]
+    epochs: int
+    mc_samples: int
+    metrics: dict[str, Any]
+    epoch_history_df: pd.DataFrame
+    uncertainty_df: pd.DataFrame
+    model_state: dict[str, Any]
+    run_count: int = 1
+
+
+@dataclass
 class WorkflowResult:
     claim: dict[str, Any] = field(default_factory=dict)
     catalog_df: pd.DataFrame = field(default_factory=pd.DataFrame)
@@ -816,8 +833,8 @@ def build_pipeline_stepper_dot(active_step: int = 1) -> str:
         (3, "3. Domain DAG"),
         (4, "4. Proxies"),
         (5, "5. Data Check"),
-        (6, "6. Diagnostics"),
-        (7, "7. GNN Train"),
+        (6, "6. Train Loop"),
+        (7, "7. Confirm Train"),
         (8, "8. XAI"),
         (9, "9. Summary"),
     ]
@@ -942,7 +959,7 @@ def extract_initial_variables(question: str) -> VariableExtractionReport:
 
 
 # ---------------------------------------------------------------------------
-# Step 2 (Between Step 1 & Domain DAG): Academic Literature & Empirical Data Check
+# Step 2: Academic Literature & Empirical Data Check
 # ---------------------------------------------------------------------------
 _EMPIRICAL_DATA_KEYWORDS = [
     "dataset", "data set", "panel data", "time series", "time-series",
@@ -1149,7 +1166,7 @@ Respond strictly with valid JSON:
 
 
 # ---------------------------------------------------------------------------
-# Step 3 (Formerly Step 2): Domain Knowledge Expansion & Domain DAG
+# Step 3: Domain Knowledge Expansion & Domain DAG
 # ---------------------------------------------------------------------------
 def expand_domain_variables(
     extraction: VariableExtractionReport,
@@ -1334,7 +1351,7 @@ Respond strictly with valid JSON matching this structure:
 
 
 # ---------------------------------------------------------------------------
-# Steps 3–4: Multi-Candidate Concept Search & Verified Data Alignment
+# Steps 4–5: Multi-Candidate Concept Search & Verified Data Alignment
 # ---------------------------------------------------------------------------
 _SEED_INDICATORS: list[dict[str, str]] = [
     {"source": "World Bank", "id": "SP.URB.TOTL.IN.ZS", "title": "Urban population (% of total population)", "unit": "%"},
@@ -1948,7 +1965,7 @@ def discover_proxies_and_available_dag(
         "- **DAG Scope Rule:** The Available-Data DAG below is restricted **only** to variables with confirmed available data.",
         f"- **Data Note:** {data_note}",
         "",
-        "Do you agree to train the Bayesian Temporal GNN on this **Available-Data DAG**, run **SHAP & Graph Explainer (XAI)**, and translate the results into plain language?",
+        "Proceed to the repeatable Bayesian Temporal GNN training step below, inspect the error and uncertainty metrics across epochs, and confirm when you are ready for interpretation (SHAP, Graph Explainer & summary).",
     ])
 
     return ProxyAvailabilityReport(
@@ -1972,7 +1989,7 @@ def discover_proxies_and_available_dag(
 
 
 # ---------------------------------------------------------------------------
-# Steps 5–9: Diagnostics, Bayesian Temporal GNN, Marginal Effects, XAI & Translation
+# Steps 6–9: Diagnostics, Repeatable Bayesian GNN Training, Confirmed XAI & Translation
 # ---------------------------------------------------------------------------
 def compute_alignment_diagnostics(
     df: pd.DataFrame, node_specs: list[dict[str, Any]]
@@ -2201,7 +2218,7 @@ def _predict_bayesian_gnn(
 
     mean_pred = np.mean(mu_arr, axis=0)
     epistemic_var = np.var(mu_arr, axis=0)
-    aleatoric_var = np.mean(ale_var_arr, axis=0)
+    aleatoric_var = np.mean(aleatoric_var_arr, axis=0)
     total_var = epistemic_var + aleatoric_var
 
     return {
@@ -2212,30 +2229,46 @@ def _predict_bayesian_gnn(
     }
 
 
-def train_gnn_and_explain(
-    df: pd.DataFrame,
-    node_specs: list[dict[str, Any]],
-    edges: list[tuple[str, str, str]],
-    seq_len: int = 4,
+def train_bayesian_gnn_only(
+    avail_report: ProxyAvailabilityReport,
     epochs: int = 120,
     mc_samples: int = 40,
+    seed: int = 42,
+    run_count: int = 1,
+    progress_cb: Callable[[int, str], None] | None = None,
     epoch_cb: Callable[[int, int, pd.DataFrame], None] | None = None,
-) -> tuple[
-    dict[str, Any],
-    pd.DataFrame,
-    pd.DataFrame,
-    pd.DataFrame,
-    pd.DataFrame,
-    pd.DataFrame,
-    pd.DataFrame,
-]:
-    node_ids = [n["id"] for n in node_specs if n["id"] in df.columns]
-    if len(node_ids) < 2:
-        node_ids = list(df.columns)
+) -> GNNTrainingReport:
+    specs = avail_report.available_node_specs
+    if len(specs) < 2:
+        raise ValueError(
+            "At least 2 variables with available data are needed to train the Bayesian Temporal GNN on the Available-Data DAG."
+        )
 
-    clean_df = df[node_ids].apply(pd.to_numeric, errors="coerce").dropna()
+    def log(step_num: int, msg: str) -> None:
+        if progress_cb:
+            progress_cb(step_num, msg)
+
+    avail_ids = [s["id"] for s in specs]
+    sub_ts = avail_report.timeseries_df[
+        [c for c in avail_ids if c in avail_report.timeseries_df.columns]
+    ].copy()
+    if sub_ts.shape[1] < 2:
+        raise ValueError("Aligned time series does not contain at least 2 available variables.")
+
+    log(6, "Step 6/9 — Checking alignment & statistical diagnostics on available variables...")
+    diagnostics_df = compute_alignment_diagnostics(sub_ts, specs)
+
+    edges, dot_graph = build_dag_from_specs(
+        specs, graph_name="AvailableDataDAG", include_status_tag=True
+    )
+
+    node_ids = [n["id"] for n in specs if n["id"] in sub_ts.columns]
+    if len(node_ids) < 2:
+        node_ids = list(sub_ts.columns)
+
+    clean_df = sub_ts[node_ids].apply(pd.to_numeric, errors="coerce").dropna()
     if len(clean_df) < 5:
-        clean_df = df[node_ids].apply(pd.to_numeric, errors="coerce").ffill().bfill().fillna(0.0)
+        clean_df = sub_ts[node_ids].apply(pd.to_numeric, errors="coerce").ffill().bfill().fillna(0.0)
 
     raw_mat = clean_df.to_numpy(dtype=float)
     means = np.mean(raw_mat, axis=0, keepdims=True)
@@ -2243,8 +2276,7 @@ def train_gnn_and_explain(
     stds = np.where(stds < 1e-8, 1.0, stds)
     norm_mat = (raw_mat - means) / stds
 
-    usable_lag = min(seq_len, max(1, len(norm_mat) - 2))
-    feat_per_node = usable_lag + 3
+    usable_lag = min(4, max(1, len(norm_mat) - 2))
     n_nodes = len(node_ids)
 
     X_all, Y_all = _build_temporal_graph_features(norm_mat, node_ids, edges, usable_lag)
@@ -2261,7 +2293,7 @@ def train_gnn_and_explain(
     eye_mat = np.eye(X_train.shape[1], dtype=float) * reg
     W_mean = np.linalg.solve(X_train.T @ X_train + eye_mat, X_train.T @ Y_train)
 
-    rng = np.random.default_rng(42)
+    rng = np.random.default_rng(int(seed))
     W_log_std = np.full_like(W_mean, -2.2)
     W_var_mean = np.zeros_like(W_mean)
     W_var_log_std = np.full_like(W_mean, -2.5)
@@ -2271,6 +2303,8 @@ def train_gnn_and_explain(
     history_rows: list[dict[str, Any]] = []
     n_epochs = max(10, min(1000, int(epochs)))
     log_interval = max(1, n_epochs // 40)
+
+    log(7, f"Step 7/9 — Training Bayesian Temporal GNN (run #{run_count}, {n_epochs} epochs)...")
 
     for ep in range(1, n_epochs + 1):
         grad_W_mean = np.zeros_like(W_mean)
@@ -2311,10 +2345,10 @@ def train_gnn_and_explain(
 
         if ep == 1 or ep % log_interval == 0 or ep == n_epochs:
             tr_out = _predict_bayesian_gnn(
-                X_train, W_mean, W_log_std, W_var_mean, W_var_log_std, means, stds, n_samples=10, seed=100 + ep
+                X_train, W_mean, W_log_std, W_var_mean, W_var_log_std, means, stds, n_samples=10, seed=100 + ep + run_count
             )
             va_out = _predict_bayesian_gnn(
-                X_test, W_mean, W_log_std, W_var_mean, W_var_log_std, means, stds, n_samples=10, seed=200 + ep
+                X_test, W_mean, W_log_std, W_var_mean, W_var_log_std, means, stds, n_samples=10, seed=200 + ep + run_count
             )
             actual_tr = Y_train * stds + means
             actual_va = Y_test * stds + means
@@ -2335,10 +2369,9 @@ def train_gnn_and_explain(
     epoch_history_df = pd.DataFrame(history_rows)
 
     test_bayes = _predict_bayesian_gnn(
-        X_test, W_mean, W_log_std, W_var_mean, W_var_log_std, means, stds, n_samples=mc_samples, seed=999
+        X_test, W_mean, W_log_std, W_var_mean, W_var_log_std, means, stds, n_samples=mc_samples, seed=999 + run_count
     )
     preds_test = test_bayes["mean"]
-    preds_test_norm = (preds_test - means) / stds
     actual_test = Y_test * stds + means
 
     rmse = float(np.sqrt(np.mean((preds_test - actual_test) ** 2)))
@@ -2360,8 +2393,8 @@ def train_gnn_and_explain(
     aleatoric_std_overall = float(np.mean(test_bayes["aleatoric_std"]))
     total_std_overall = float(np.mean(test_bayes["total_std"]))
 
-    id_to_label = {n["id"]: n["label"] for n in node_specs}
-    id_to_role = {n["id"]: str(n.get("role") or "") for n in node_specs}
+    id_to_label = {n["id"]: n["label"] for n in specs}
+    id_to_role = {n["id"]: str(n.get("role") or "") for n in specs}
 
     uncertainty_rows: list[dict[str, Any]] = []
     for j, nid in enumerate(node_ids):
@@ -2381,78 +2414,8 @@ def train_gnn_and_explain(
         })
     uncertainty_df = pd.DataFrame(uncertainty_rows)
 
-    outcome_indices = [
-        i for i, nid in enumerate(node_ids)
-        if next((s.get("role") == "Outcome" for s in node_specs if s["id"] == nid), False)
-    ]
-    target_cols = outcome_indices if outcome_indices else [n_nodes - 1]
-
-    base_pred_target = preds_test_norm[:, target_cols]
-    attributions: dict[str, float] = {}
-
-    for node_idx, nid in enumerate(node_ids):
-        X_perm = X_test.copy()
-        col_slice = slice(node_idx * feat_per_node, (node_idx + 1) * feat_per_node)
-        rng_p = np.random.default_rng(42 + node_idx)
-        perm_order = rng_p.permutation(len(X_perm))
-        X_perm[:, col_slice] = X_perm[perm_order, col_slice]
-        perm_pred_target = (X_perm @ W_mean)[:, target_cols]
-        score = float(np.mean(np.abs(base_pred_target - perm_pred_target)))
-        attributions[id_to_label.get(nid, nid)] = round(score, 6)
-
-    shap_df = (
-        pd.DataFrame.from_dict(attributions, orient="index", columns=["Attribution Score"])
-        .sort_values("Attribution Score", ascending=False)
-    )
-    shap_df.index.name = "Variable"
-
-    active_edges = {(u, v) for u, v, _ in edges}
-    edge_rows: list[dict[str, Any]] = []
-    sens_rows: list[dict[str, Any]] = []
-
-    for u, v, role in edges:
-        ablated_mask = {pair for pair in active_edges if pair != (u, v)}
-        X_abl, _ = _build_temporal_graph_features(
-            norm_mat, node_ids, edges, usable_lag, edge_mask=ablated_mask
-        )
-        X_abl_test = X_abl[split_idx:] if len(X_abl) > split_idx else X_abl
-        abl_pred_target = (X_abl_test @ W_mean)[:, target_cols]
-        delta = float(np.mean(np.abs(base_pred_target - abl_pred_target)))
-        edge_rows.append({
-            "Edge": f"{u} -> {v}",
-            "Channel / Role": role,
-            "Edge Sensitivity (|Δ Pred|)": round(delta, 6),
-        })
-        sens_rows.append({
-            "source_id": u,
-            "target_id": v,
-            "source_label": id_to_label.get(u, u),
-            "target_label": id_to_label.get(v, v),
-            "role": role,
-            "sensitivity": round(delta, 6),
-        })
-
-    edge_xai_df = pd.DataFrame(edge_rows)
-    if not edge_xai_df.empty:
-        edge_xai_df = edge_xai_df.sort_values("Edge Sensitivity (|Δ Pred|)", ascending=False).reset_index(drop=True)
-
-    marginal_effects_df = compute_marginal_effects(
-        norm_mat=norm_mat,
-        means=means,
-        stds=stds,
-        node_ids=node_ids,
-        node_specs=node_specs,
-        edges=edges,
-        W=W_mean,
-        X_test=X_test,
-        usable_lag=usable_lag,
-        shap_df=shap_df,
-        edge_xai_df=edge_xai_df,
-        top_k_edges=8,
-    )
-
-    sensitivity_df = pd.DataFrame(sens_rows)
     metrics = {
+        "training_run": int(run_count),
         "test_rmse": round(rmse, 4),
         "test_mae": round(mae, 4),
         "test_mape_pct": round(mape_pct, 2),
@@ -2466,84 +2429,35 @@ def train_gnn_and_explain(
         "seq_len": usable_lag,
         "train_samples": int(len(X_train)),
         "test_samples": int(len(X_test)),
+        "n_nodes": n_nodes,
     }
-    return (
-        metrics,
-        shap_df,
-        edge_xai_df,
-        marginal_effects_df,
-        sensitivity_df,
-        epoch_history_df,
-        uncertainty_df,
-    )
 
+    model_state = {
+        "norm_mat": norm_mat,
+        "means": means,
+        "stds": stds,
+        "usable_lag": usable_lag,
+        "split_idx": split_idx,
+        "X_test": X_test,
+        "Y_test": Y_test,
+        "W_mean": W_mean,
+        "preds_test_norm": (preds_test - means) / stds,
+    }
 
-def compute_shap_and_graph_explainer(
-    df: pd.DataFrame,
-    node_specs: list[dict[str, Any]],
-    edges: list[tuple[str, str, str]],
-    seq_len: int = 4,
-    epochs: int = 120,
-    mc_samples: int = 40,
-    epoch_cb: Callable[[int, int, pd.DataFrame], None] | None = None,
-) -> tuple[
-    dict[str, Any],
-    pd.DataFrame,
-    pd.DataFrame,
-    pd.DataFrame,
-    pd.DataFrame,
-    pd.DataFrame,
-    pd.DataFrame,
-    pd.DataFrame,
-]:
-    (
-        metrics,
-        shap_df,
-        edge_xai_df,
-        marginal_effects_df,
-        sensitivity_df,
-        epoch_history_df,
-        uncertainty_df,
-    ) = train_gnn_and_explain(
-        df,
-        node_specs,
-        edges,
-        seq_len=seq_len,
-        epochs=epochs,
-        mc_samples=mc_samples,
-        epoch_cb=epoch_cb,
-    )
-
-    id_to_label = {n["id"]: n["label"] for n in node_specs}
-    graph_exp_rows: list[dict[str, Any]] = []
-    for _, r in edge_xai_df.iterrows():
-        edge_raw = str(r.get("Edge", ""))
-        parts = [p.strip() for p in edge_raw.split("->", 1)]
-        if len(parts) == 2 and parts[0] and parts[1]:
-            u_lbl = id_to_label.get(parts[0], parts[0])
-            v_lbl = id_to_label.get(parts[1], parts[1])
-            plain_path = f"{u_lbl} -> {v_lbl}"
-        else:
-            plain_path = edge_raw
-        graph_exp_rows.append({
-            "Pathway (Plain)": plain_path,
-            "Graph Edge": edge_raw,
-            "Causal Role": r.get("Channel / Role", ""),
-            "Graph Explainer Importance": r.get("Edge Sensitivity (|Δ Pred|)", 0.0),
-        })
-    graph_explainer_df = pd.DataFrame(graph_exp_rows)
-    metrics["xai_method"] = (
-        "Bayesian Temporal GNN + SHAP / Permutation Attribution + Graph Explainer + Marginal Effects"
-    )
-    return (
-        metrics,
-        shap_df,
-        graph_explainer_df,
-        edge_xai_df,
-        marginal_effects_df,
-        sensitivity_df,
-        epoch_history_df,
-        uncertainty_df,
+    return GNNTrainingReport(
+        avail_report=avail_report,
+        sub_ts=sub_ts,
+        diagnostics_df=diagnostics_df,
+        edges=edges,
+        dot_graph=dot_graph,
+        node_ids=node_ids,
+        epochs=n_epochs,
+        mc_samples=int(mc_samples),
+        metrics=metrics,
+        epoch_history_df=epoch_history_df,
+        uncertainty_df=uncertainty_df,
+        model_state=model_state,
+        run_count=int(run_count),
     )
 
 
@@ -2673,71 +2587,139 @@ def translate_xai_to_simple_language(
     return simple_text, False
 
 
-def run_gnn_xai_and_translation(
-    avail_report: ProxyAvailabilityReport,
+def run_interpretation_from_training(
+    training_report: GNNTrainingReport,
     confirmed: bool = True,
-    epochs: int = 120,
-    mc_samples: int = 40,
     progress_cb: Callable[[int, str], None] | None = None,
-    epoch_cb: Callable[[int, int, pd.DataFrame], None] | None = None,
 ) -> WorkflowResult | None:
     if not confirmed:
         return None
-
-    specs = avail_report.available_node_specs
-    edges = avail_report.available_dag_edges
-    if len(specs) < 2:
-        raise ValueError(
-            "At least 2 variables with available data are needed to train the Bayesian Temporal GNN on the Available-Data DAG."
-        )
 
     def log(step_num: int, msg: str) -> None:
         if progress_cb:
             progress_cb(step_num, msg)
 
-    avail_ids = [s["id"] for s in specs]
-    sub_ts = avail_report.timeseries_df[
-        [c for c in avail_ids if c in avail_report.timeseries_df.columns]
-    ].copy()
-    if sub_ts.shape[1] < 2:
-        raise ValueError("Aligned time series does not contain at least 2 available variables.")
+    avail_report = training_report.avail_report
+    specs = avail_report.available_node_specs
+    edges = training_report.edges
+    node_ids = training_report.node_ids
+    state = training_report.model_state
 
-    log(6, "Step 6/9 — Checking alignment & statistical diagnostics on available variables...")
-    diagnostics_df = compute_alignment_diagnostics(sub_ts, specs)
+    norm_mat = state["norm_mat"]
+    means = state["means"]
+    stds = state["stds"]
+    usable_lag = state["usable_lag"]
+    split_idx = state["split_idx"]
+    X_test = state["X_test"]
+    W_mean = state["W_mean"]
+    preds_test_norm = state["preds_test_norm"]
 
-    log(6, "Step 6/9 — Validating Available-Data DAG...")
-    edges, dot_graph = build_dag_from_specs(
-        specs, graph_name="AvailableDataDAG", include_status_tag=True
-    )
+    feat_per_node = usable_lag + 3
+    n_nodes = len(node_ids)
+    id_to_label = {n["id"]: n["label"] for n in specs}
 
-    log(7, f"Step 7/9 — Training Bayesian Temporal GNN across {epochs} epochs (epistemic & aleatoric uncertainty)...")
     log(8, "Step 8/9 — Computing SHAP, Graph Explainer & Successor Marginal Effects (XAI)...")
-    (
-        metrics,
-        shap_df,
-        graph_explainer_df,
-        edge_xai_df,
-        marginal_effects_df,
-        sensitivity_df,
-        epoch_history_df,
-        uncertainty_df,
-    ) = compute_shap_and_graph_explainer(
-        sub_ts,
-        specs,
-        edges,
-        epochs=epochs,
-        mc_samples=mc_samples,
-        epoch_cb=epoch_cb,
+
+    outcome_indices = [
+        i for i, nid in enumerate(node_ids)
+        if next((s.get("role") == "Outcome" for s in specs if s["id"] == nid), False)
+    ]
+    target_cols = outcome_indices if outcome_indices else [n_nodes - 1]
+    base_pred_target = preds_test_norm[:, target_cols]
+
+    attributions: dict[str, float] = {}
+    for node_idx, nid in enumerate(node_ids):
+        X_perm = X_test.copy()
+        col_slice = slice(node_idx * feat_per_node, (node_idx + 1) * feat_per_node)
+        rng_p = np.random.default_rng(42 + node_idx + training_report.run_count)
+        perm_order = rng_p.permutation(len(X_perm))
+        X_perm[:, col_slice] = X_perm[perm_order, col_slice]
+        perm_pred_target = (X_perm @ W_mean)[:, target_cols]
+        score = float(np.mean(np.abs(base_pred_target - perm_pred_target)))
+        attributions[id_to_label.get(nid, nid)] = round(score, 6)
+
+    shap_df = (
+        pd.DataFrame.from_dict(attributions, orient="index", columns=["Attribution Score"])
+        .sort_values("Attribution Score", ascending=False)
+    )
+    shap_df.index.name = "Variable"
+
+    active_edges = {(u, v) for u, v, _ in edges}
+    edge_rows: list[dict[str, Any]] = []
+    sens_rows: list[dict[str, Any]] = []
+
+    for u, v, role in edges:
+        ablated_mask = {pair for pair in active_edges if pair != (u, v)}
+        X_abl, _ = _build_temporal_graph_features(
+            norm_mat, node_ids, edges, usable_lag, edge_mask=ablated_mask
+        )
+        X_abl_test = X_abl[split_idx:] if len(X_abl) > split_idx else X_abl
+        abl_pred_target = (X_abl_test @ W_mean)[:, target_cols]
+        delta = float(np.mean(np.abs(base_pred_target - abl_pred_target)))
+        edge_rows.append({
+            "Edge": f"{u} -> {v}",
+            "Channel / Role": role,
+            "Edge Sensitivity (|Δ Pred|)": round(delta, 6),
+        })
+        sens_rows.append({
+            "source_id": u,
+            "target_id": v,
+            "source_label": id_to_label.get(u, u),
+            "target_label": id_to_label.get(v, v),
+            "role": role,
+            "sensitivity": round(delta, 6),
+        })
+
+    edge_xai_df = pd.DataFrame(edge_rows)
+    if not edge_xai_df.empty:
+        edge_xai_df = edge_xai_df.sort_values("Edge Sensitivity (|Δ Pred|)", ascending=False).reset_index(drop=True)
+
+    marginal_effects_df = compute_marginal_effects(
+        norm_mat=norm_mat,
+        means=means,
+        stds=stds,
+        node_ids=node_ids,
+        node_specs=specs,
+        edges=edges,
+        W=W_mean,
+        X_test=X_test,
+        usable_lag=usable_lag,
+        shap_df=shap_df,
+        edge_xai_df=edge_xai_df,
+        top_k_edges=8,
     )
 
-    log(9, "Step 9/9 — Translating XAI & Bayesian uncertainty into simple everyday language...")
+    graph_exp_rows: list[dict[str, Any]] = []
+    for _, r in edge_xai_df.iterrows():
+        edge_raw = str(r.get("Edge", ""))
+        parts = [p.strip() for p in edge_raw.split("->", 1)]
+        if len(parts) == 2 and parts[0] and parts[1]:
+            u_lbl = id_to_label.get(parts[0], parts[0])
+            v_lbl = id_to_label.get(parts[1], parts[1])
+            plain_path = f"{u_lbl} -> {v_lbl}"
+        else:
+            plain_path = edge_raw
+        graph_exp_rows.append({
+            "Pathway (Plain)": plain_path,
+            "Graph Edge": edge_raw,
+            "Causal Role": r.get("Channel / Role", ""),
+            "Graph Explainer Importance": r.get("Edge Sensitivity (|Δ Pred|)", 0.0),
+        })
+    graph_explainer_df = pd.DataFrame(graph_exp_rows)
+
+    metrics = dict(training_report.metrics)
+    metrics["xai_method"] = (
+        "Bayesian Temporal GNN + SHAP / Permutation Attribution + Graph Explainer + Marginal Effects"
+    )
+
+    log(9, "Step 9/9 — Translating confirmed training & XAI into simple everyday language...")
     simple_summary, llm_trans_used = translate_xai_to_simple_language(
         avail_report.question,
         avail_report.claim,
         specs,
         shap_df,
         graph_explainer_df,
-        sensitivity_df,
+        pd.DataFrame(sens_rows),
         avail_report.scope_summary,
         metrics,
         avail_report.data_source_note,
@@ -2753,23 +2735,43 @@ def run_gnn_xai_and_translation(
         claim=avail_report.claim,
         catalog_df=combined_catalog,
         indicators=avail_report.proxy_mapping_df,
-        timeseries=sub_ts,
+        timeseries=training_report.sub_ts,
         provenance_df=avail_report.provenance_df,
-        diagnostics_df=diagnostics_df,
-        epoch_history_df=epoch_history_df,
-        uncertainty_df=uncertainty_df,
-        dot_graph=dot_graph,
+        diagnostics_df=training_report.diagnostics_df,
+        epoch_history_df=training_report.epoch_history_df,
+        uncertainty_df=training_report.uncertainty_df,
+        dot_graph=training_report.dot_graph,
         step_graph_dot=build_pipeline_stepper_dot(active_step=9),
         graph_edges=edges,
-        node_names=avail_ids,
+        node_names=node_ids,
         metrics=metrics,
         shap_df=shap_df,
         edge_xai_df=graph_explainer_df if not graph_explainer_df.empty else edge_xai_df,
         marginal_effects_df=marginal_effects_df,
-        sensitivity_df=sensitivity_df,
+        sensitivity_df=pd.DataFrame(sens_rows),
         scope_summary=avail_report.scope_summary,
         summary=simple_summary,
         summary_llm_used=llm_trans_used,
         data_source_note=avail_report.data_source_note,
         llm_used=avail_report.llm_used or llm_trans_used,
     )
+
+
+def run_gnn_xai_and_translation(
+    avail_report: ProxyAvailabilityReport,
+    confirmed: bool = True,
+    epochs: int = 120,
+    mc_samples: int = 40,
+    progress_cb: Callable[[int, str], None] | None = None,
+    epoch_cb: Callable[[int, int, pd.DataFrame], None] | None = None,
+) -> WorkflowResult | None:
+    if not confirmed:
+        return None
+    tr = train_bayesian_gnn_only(
+        avail_report=avail_report,
+        epochs=epochs,
+        mc_samples=mc_samples,
+        progress_cb=progress_cb,
+        epoch_cb=epoch_cb,
+    )
+    return run_interpretation_from_training(tr, confirmed=True, progress_cb=progress_cb)
