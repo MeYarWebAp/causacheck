@@ -84,11 +84,13 @@ class WorkflowResult:
 
 
 # ---------------------------------------------------------------------------
-# Secrets, LLM Client, Fast Retry/Backoff, Caches & Error Surfacing
+# Secrets, LLM Client (Ollama + Gemini), Caches & Error Surfacing
 # ---------------------------------------------------------------------------
 _LAST_LLM_ERROR: str | None = None
+_ACTIVE_PROVIDER_OVERRIDE: str | None = None
+_ACTIVE_OLLAMA_MODEL_OVERRIDE: str | None = None
 _CLAIM_CACHE: dict[str, tuple[dict[str, Any], bool]] = {}
-_DOMAIN_CACHE: dict[tuple[str, str, str, str], DomainExpansionReport] = {}
+_DOMAIN_CACHE: dict[tuple[str, str, str, str, str], DomainExpansionReport] = {}
 _WB_INDICATOR_CACHE: dict[str, list[dict[str, Any]]] = {}
 _WB_SERIES_CACHE: dict[tuple[str, str], pd.Series] = {}
 _FRED_SERIES_CACHE: dict[tuple[str, str], pd.Series] = {}
@@ -104,6 +106,19 @@ def clear_llm_caches() -> None:
     _DOMAIN_CACHE.clear()
 
 
+def set_runtime_llm_config(
+    provider: str | None = None,
+    ollama_model: str | None = None,
+) -> None:
+    global _ACTIVE_PROVIDER_OVERRIDE, _ACTIVE_OLLAMA_MODEL_OVERRIDE
+    if provider is not None:
+        p = provider.strip().lower()
+        _ACTIVE_PROVIDER_OVERRIDE = None if p in ("", "default") else p
+    if ollama_model is not None:
+        m = ollama_model.strip()
+        _ACTIVE_OLLAMA_MODEL_OVERRIDE = m or None
+
+
 def _get_secret_or_env(name: str) -> str | None:
     try:
         import streamlit as st
@@ -114,6 +129,34 @@ def _get_secret_or_env(name: str) -> str | None:
         pass
     env_val = os.getenv(name, "").strip()
     return env_val or None
+
+
+def _get_llm_provider_mode() -> str:
+    if _ACTIVE_PROVIDER_OVERRIDE:
+        return _ACTIVE_PROVIDER_OVERRIDE
+    raw = (_get_secret_or_env("LLM_PROVIDER") or "auto").strip().lower()
+    return raw or "auto"
+
+
+def _get_ollama_base_url() -> str:
+    url = (_get_secret_or_env("OLLAMA_BASE_URL") or "http://localhost:11434").strip()
+    return url.rstrip("/")
+
+
+def _get_ollama_model(default: str = "llama3.2") -> str:
+    if _ACTIVE_OLLAMA_MODEL_OVERRIDE:
+        return _ACTIVE_OLLAMA_MODEL_OVERRIDE
+    return _get_secret_or_env("OLLAMA_MODEL") or default
+
+
+def _get_ollama_timeout() -> float:
+    raw = _get_secret_or_env("OLLAMA_TIMEOUT")
+    if raw:
+        try:
+            return max(5.0, float(raw))
+        except ValueError:
+            pass
+    return 45.0
 
 
 def _get_gemini_api_key() -> str | None:
@@ -171,6 +214,80 @@ def _call_with_retry(
     return None, last_err, False
 
 
+def _parse_json_payload(raw: str, source_label: str) -> tuple[dict[str, Any] | None, str | None]:
+    cleaned = re.sub(
+        r"^```(?:json)?\s*|\s*```$", "", raw.strip(), flags=re.IGNORECASE | re.DOTALL
+    ).strip()
+    try:
+        parsed = json.loads(cleaned)
+    except json.JSONDecodeError as exc:
+        match = re.search(r"\{.*\}", cleaned, flags=re.DOTALL)
+        if not match:
+            return None, f"Invalid JSON from '{source_label}': {exc}"
+        try:
+            parsed = json.loads(match.group(0))
+        except json.JSONDecodeError as exc2:
+            return None, f"Invalid JSON block from '{source_label}': {exc2}"
+    if not isinstance(parsed, dict):
+        return None, f"Parsed JSON from '{source_label}' was not a dict."
+    return parsed, None
+
+
+def _invoke_ollama_chat(
+    prompt: str,
+    model_name: str,
+    json_mode: bool,
+    max_tokens: int,
+) -> tuple[str | None, str | None]:
+    base_url = _get_ollama_base_url()
+    timeout = _get_ollama_timeout()
+    payload: dict[str, Any] = {
+        "model": model_name,
+        "messages": [{"role": "user", "content": prompt}],
+        "stream": False,
+        "options": {"num_predict": max_tokens, "temperature": 0.2},
+    }
+    if json_mode:
+        payload["format"] = "json"
+
+    resp = requests.post(f"{base_url}/api/chat", json=payload, timeout=timeout)
+    if not resp.ok:
+        detail = resp.text.strip()[:300]
+        return None, f"Ollama HTTP {resp.status_code} ({model_name}): {detail}"
+    data = resp.json()
+    content = ((data.get("message") or {}).get("content") or "").strip()
+    if not content:
+        return None, f"Empty response from Ollama model '{model_name}'."
+    return content, None
+
+
+def _call_ollama_json(
+    prompt: str,
+    model: str | None = None,
+    max_output_tokens: int = 1024,
+) -> tuple[dict[str, Any] | None, str | None]:
+    model_name = (model or "").strip() or _get_ollama_model()
+    try:
+        raw, err = _invoke_ollama_chat(prompt, model_name, json_mode=True, max_tokens=max_output_tokens)
+        if err or not raw:
+            return None, err or f"Ollama JSON failed for '{model_name}'."
+        return _parse_json_payload(raw, f"ollama:{model_name}")
+    except Exception as exc:
+        return None, f"Ollama connection/error ({model_name}): {type(exc).__name__}: {exc}"
+
+
+def _call_ollama_text(
+    prompt: str,
+    model: str | None = None,
+    max_output_tokens: int = 1024,
+) -> tuple[str | None, str | None]:
+    model_name = (model or "").strip() or _get_ollama_model()
+    try:
+        return _invoke_ollama_chat(prompt, model_name, json_mode=False, max_tokens=max_output_tokens)
+    except Exception as exc:
+        return None, f"Ollama connection/error ({model_name}): {type(exc).__name__}: {exc}"
+
+
 def _invoke_gemini_json_once(
     prompt: str,
     model_name: str,
@@ -192,29 +309,17 @@ def _invoke_gemini_json_once(
     raw = (getattr(response, "text", None) or "").strip()
     if not raw:
         return None, f"Empty response text from model '{model_name}'."
-    cleaned = re.sub(
-        r"^```(?:json)?\s*|\s*```$", "", raw, flags=re.IGNORECASE | re.DOTALL
-    ).strip()
-    parsed = json.loads(cleaned)
-    if not isinstance(parsed, dict):
-        return None, f"Parsed JSON from '{model_name}' was not a dict."
-    return parsed, None
+    return _parse_json_payload(raw, model_name)
 
 
 def _call_gemini_json(
     prompt: str,
     model: str | None = None,
     max_output_tokens: int = 4096,
-) -> tuple[dict[str, Any] | None, bool]:
-    global _LAST_LLM_ERROR
-    _LAST_LLM_ERROR = None
-
+) -> tuple[dict[str, Any] | None, str | None]:
     api_key = _get_gemini_api_key()
     if not api_key:
-        _LAST_LLM_ERROR = (
-            "No GEMINI_API_KEY or GOOGLE_API_KEY found in Streamlit secrets or environment."
-        )
-        return None, False
+        return None, "No GEMINI_API_KEY or GOOGLE_API_KEY found in Streamlit secrets or environment."
 
     primary_model = (model or "").strip() or _get_gemini_model()
     parsed, err, should_try_fallback = _call_with_retry(
@@ -223,7 +328,7 @@ def _call_gemini_json(
         base_delay=0.4,
     )
     if parsed is not None:
-        return parsed, True
+        return parsed, None
 
     fallback_model = _get_gemini_fallback_model()
     if should_try_fallback and fallback_model:
@@ -233,14 +338,12 @@ def _call_gemini_json(
             base_delay=0.3,
         )
         if fb_parsed is not None:
-            return fb_parsed, True
-        _LAST_LLM_ERROR = (
+            return fb_parsed, None
+        return None, (
             f"Primary ({primary_model}) failed [{err}]; fallback ({fallback_model}) failed [{fb_err}]"
         )
-        return None, False
 
-    _LAST_LLM_ERROR = err
-    return None, False
+    return None, err
 
 
 def _invoke_gemini_text_once(
@@ -268,16 +371,10 @@ def _call_gemini_text(
     prompt: str,
     model: str | None = None,
     max_output_tokens: int = 1024,
-) -> tuple[str | None, bool]:
-    global _LAST_LLM_ERROR
-    _LAST_LLM_ERROR = None
-
+) -> tuple[str | None, str | None]:
     api_key = _get_gemini_api_key()
     if not api_key:
-        _LAST_LLM_ERROR = (
-            "No GEMINI_API_KEY or GOOGLE_API_KEY found in Streamlit secrets or environment."
-        )
-        return None, False
+        return None, "No GEMINI_API_KEY or GOOGLE_API_KEY found in Streamlit secrets or environment."
 
     primary_model = (model or "").strip() or _get_gemini_model()
     txt, err, should_try_fallback = _call_with_retry(
@@ -286,7 +383,7 @@ def _call_gemini_text(
         base_delay=0.4,
     )
     if txt is not None:
-        return txt, True
+        return txt, None
 
     fallback_model = _get_gemini_fallback_model()
     if should_try_fallback and fallback_model:
@@ -296,13 +393,81 @@ def _call_gemini_text(
             base_delay=0.3,
         )
         if fb_txt is not None:
-            return fb_txt, True
-        _LAST_LLM_ERROR = (
+            return fb_txt, None
+        return None, (
             f"Primary ({primary_model}) failed [{err}]; fallback ({fallback_model}) failed [{fb_err}]"
         )
+
+    return None, err
+
+
+def _call_llm_json(
+    prompt: str,
+    max_output_tokens: int = 2048,
+) -> tuple[dict[str, Any] | None, bool]:
+    global _LAST_LLM_ERROR
+    _LAST_LLM_ERROR = None
+    mode = _get_llm_provider_mode()
+
+    if mode in ("none", "fallback", "heuristic", "offline"):
+        _LAST_LLM_ERROR = "LLM disabled by provider selection; using local heuristic fallback."
         return None, False
 
-    _LAST_LLM_ERROR = err
+    errors: list[str] = []
+
+    if mode in ("ollama", "auto"):
+        parsed, err = _call_ollama_json(prompt, max_output_tokens=max_output_tokens)
+        if parsed is not None:
+            return parsed, True
+        if err:
+            errors.append(err)
+        if mode == "ollama":
+            _LAST_LLM_ERROR = " | ".join(errors)
+            return None, False
+
+    if mode in ("gemini", "auto"):
+        parsed, err = _call_gemini_json(prompt, max_output_tokens=max_output_tokens)
+        if parsed is not None:
+            return parsed, True
+        if err:
+            errors.append(err)
+
+    _LAST_LLM_ERROR = " | ".join(errors) if errors else "No LLM provider succeeded."
+    return None, False
+
+
+def _call_llm_text(
+    prompt: str,
+    max_output_tokens: int = 1024,
+) -> tuple[str | None, bool]:
+    global _LAST_LLM_ERROR
+    _LAST_LLM_ERROR = None
+    mode = _get_llm_provider_mode()
+
+    if mode in ("none", "fallback", "heuristic", "offline"):
+        _LAST_LLM_ERROR = "LLM disabled by provider selection; using local template summary."
+        return None, False
+
+    errors: list[str] = []
+
+    if mode in ("ollama", "auto"):
+        txt, err = _call_ollama_text(prompt, max_output_tokens=max_output_tokens)
+        if txt is not None:
+            return txt, True
+        if err:
+            errors.append(err)
+        if mode == "ollama":
+            _LAST_LLM_ERROR = " | ".join(errors)
+            return None, False
+
+    if mode in ("gemini", "auto"):
+        txt, err = _call_gemini_text(prompt, max_output_tokens=max_output_tokens)
+        if txt is not None:
+            return txt, True
+        if err:
+            errors.append(err)
+
+    _LAST_LLM_ERROR = " | ".join(errors) if errors else "No LLM provider succeeded."
     return None, False
 
 
@@ -518,7 +683,8 @@ def build_pipeline_stepper_dot(active_step: int = 1) -> str:
 # Step 1: Variable Extraction
 # ---------------------------------------------------------------------------
 def parse_claim(question: str) -> tuple[dict[str, Any], bool]:
-    cache_key = re.sub(r"\s+", " ", question.strip().lower())
+    prov_tag = f"{_get_llm_provider_mode()}:{_get_ollama_model()}:{_get_gemini_model()}"
+    cache_key = f"{prov_tag}|{re.sub(r'\\s+', ' ', question.strip().lower())}"
     if cache_key in _CLAIM_CACHE:
         cached_claim, cached_llm = _CLAIM_CACHE[cache_key]
         return dict(cached_claim), cached_llm
@@ -545,7 +711,7 @@ Respond strictly as JSON with keys:
 - "horizon": string
 - "search_terms": list of strings
 """
-    data, ok = _call_gemini_json(prompt)
+    data, ok = _call_llm_json(prompt, max_output_tokens=1024)
     if ok and isinstance(data, dict):
         inf_var = _clean_noun_phrase(
             data.get("influencing_variable") or data.get("treatment"),
@@ -632,8 +798,10 @@ def expand_domain_variables(
         extraction.depending_variable,
     )
     region = str(extraction.claim.get("region") or "WLD").strip()
+    prov_tag = f"{_get_llm_provider_mode()}:{_get_ollama_model()}:{_get_gemini_model()}"
 
     domain_cache_key = (
+        prov_tag,
         re.sub(r"\s+", " ", extraction.question.strip().lower()),
         inf_var.lower(),
         dep_var.lower(),
@@ -674,7 +842,7 @@ Respond strictly as JSON:
   "extra_search_terms": ["string"]
 }}
 """
-    llm_data, ok = _call_gemini_json(prompt)
+    llm_data, ok = _call_llm_json(prompt, max_output_tokens=1536)
     llm_used = False
 
     used_ids: set[str] = set()
@@ -1695,7 +1863,7 @@ def translate_xai_to_simple_language(
         f"Forecast Error (RMSE): {metrics.get('test_rmse')}\n"
         f"Data Note: {data_note}"
     )
-    llm_txt, ok = _call_gemini_text(prompt, max_output_tokens=1024)
+    llm_txt, ok = _call_llm_text(prompt, max_output_tokens=1024)
     if ok and llm_txt:
         return llm_txt, True
     return simple_text, False
