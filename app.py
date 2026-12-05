@@ -79,7 +79,7 @@ with st.sidebar:
     groq_model_input = st.text_input(
         "Groq Model",
         value=default_groq_model,
-        help="Groq chat model ID (e.g., openai/gpt-oss-20b, openai/gpt-oss-120b, qwen/qwen3.8-27b)",
+        help="Groq chat model ID (e.g., openai/gpt-oss-20b, openai/gpt-oss-120b, llama-3.3-70b-versatile)",
         key="groq_model_input",
     )
     ollama_model_input = st.text_input(
@@ -91,7 +91,7 @@ with st.sidebar:
     gnn_epochs_input = st.slider(
         "Bayesian GNN Epochs",
         min_value=20,
-        max_value=300,
+        max_value=1000,
         value=120,
         step=20,
         key="gnn_epochs_slider",
@@ -339,7 +339,10 @@ if avail is not None and st.session_state["workflow_result"] is None:
             try:
                 prog = st.progress(4 / 9.0)
                 status = st.status("Training Bayesian Temporal GNN & running XAI...", expanded=True)
-                live_epoch_chart = st.empty()
+                live_c1, live_c2 = st.columns(2)
+                live_rmse_spot = live_c1.empty()
+                live_unc_spot = live_c2.empty()
+                last_live_render = 0.0
                 t0 = _time.monotonic()
 
                 def _on_gnn_prog(step_num: int, msg: str) -> None:
@@ -348,12 +351,16 @@ if avail is not None and st.session_state["workflow_result"] is None:
                     stepper.graphviz_chart(build_pipeline_stepper_dot(active_step=step_num))
 
                 def _on_epoch_step(ep: int, total_ep: int, hist_df) -> None:
+                    nonlocal last_live_render
                     frac = 6.5 / 9.0 + (ep / max(1, total_ep)) * (1.5 / 9.0)
                     prog.progress(min(max(frac, 0.0), 1.0))
-                    if hist_df is not None and not hist_df.empty and "Epoch" in hist_df.columns:
-                        live_epoch_chart.line_chart(
-                            hist_df.set_index("Epoch")[["Train RMSE", "Test RMSE"]]
-                        )
+                    now = _time.monotonic()
+                    if (now - last_live_render) >= 0.25 or ep == total_ep:
+                        last_live_render = now
+                        if hist_df is not None and not hist_df.empty and "Epoch" in hist_df.columns:
+                            idx_df = hist_df.set_index("Epoch")
+                            live_rmse_spot.line_chart(idx_df[["Train RMSE", "Test RMSE"]])
+                            live_unc_spot.line_chart(idx_df[["Epistemic Std", "Aleatoric Std"]])
 
                 ts_df = avail.timeseries_df
                 ts_sig = tuple(
@@ -398,7 +405,7 @@ if avail is not None and st.session_state["workflow_result"] is None:
                 st.exception(exc)
 
 # ---------------------------------------------------------------------------
-# Step 5-9: Final Results
+# Step 5-9: Final Results (Paragraph Summary + Clickable Detail Tabs)
 # ---------------------------------------------------------------------------
 res = st.session_state["workflow_result"]
 if isinstance(res, WorkflowResult):
@@ -409,7 +416,7 @@ if isinstance(res, WorkflowResult):
         st.session_state["workflow_result"] = None
         st.rerun()
 
-    st.subheader("Simple-Language Explanation of SHAP & Graph Explainer (XAI)")
+    st.subheader("Overall Summary")
     st.caption(
         f"Summary source: {'LLM Plain-Language Translation' if getattr(res, 'summary_llm_used', False) else 'Local Structured Summary (Fallback)'}"
     )
@@ -424,57 +431,72 @@ if isinstance(res, WorkflowResult):
         m_cols[3].metric("Epistemic Std", str(res.metrics.get("epistemic_std", "—")))
         m_cols[4].metric("Aleatoric Std", str(res.metrics.get("aleatoric_std", "—")))
 
-    if not res.epoch_history_df.empty:
-        st.subheader("Bayesian GNN Training Epochs")
-        st.caption(
-            "Progression across training epochs: RMSE tracks fit error while Epistemic Std (scarce-data model uncertainty) "
-            "and Aleatoric Std (data noise) capture predictive uncertainty."
-        )
-        ep_c1, ep_c2 = st.columns(2)
-        with ep_c1:
-            st.markdown("**RMSE Across Epochs**")
-            st.line_chart(res.epoch_history_df.set_index("Epoch")[["Train RMSE", "Test RMSE"]])
-        with ep_c2:
-            st.markdown("**Uncertainty Across Epochs**")
-            st.line_chart(
-                res.epoch_history_df.set_index("Epoch")[["Epistemic Std", "Aleatoric Std"]]
+    tab_overview, tab_dag, tab_shap, tab_data = st.tabs([
+        "Training Epochs & Uncertainty",
+        "DAG & Causal Pathways",
+        "SHAP Attribution",
+        "Data & Diagnostics",
+    ])
+
+    with tab_overview:
+        if not res.epoch_history_df.empty:
+            st.markdown("### Error & Uncertainty Across Epochs")
+            st.caption(
+                "Simultaneous view of training/test error (RMSE) and Bayesian uncertainty "
+                "(Epistemic Std for scarce-data model uncertainty; Aleatoric Std for data noise)."
             )
-        st.dataframe(res.epoch_history_df, use_container_width=True, hide_index=True)
+            ep_c1, ep_c2 = st.columns(2)
+            with ep_c1:
+                st.markdown("**RMSE Across Epochs**")
+                st.line_chart(res.epoch_history_df.set_index("Epoch")[["Train RMSE", "Test RMSE"]])
+            with ep_c2:
+                st.markdown("**Epistemic vs. Aleatoric Std Across Epochs**")
+                st.line_chart(
+                    res.epoch_history_df.set_index("Epoch")[["Epistemic Std", "Aleatoric Std"]]
+                )
+            st.dataframe(res.epoch_history_df, use_container_width=True, hide_index=True)
 
-    if not res.uncertainty_df.empty:
-        st.subheader("Epistemic vs. Aleatoric Uncertainty by Variable")
-        st.dataframe(res.uncertainty_df, use_container_width=True, hide_index=True)
+        if not res.uncertainty_df.empty:
+            st.markdown("### Uncertainty Decomposition by Variable")
+            st.dataframe(res.uncertainty_df, use_container_width=True, hide_index=True)
 
-    st.subheader("Available-Data DAG Used in Bayesian Temporal GNN")
-    st.graphviz_chart(res.dot_graph)
+    with tab_dag:
+        st.markdown("### Available-Data DAG Used in Bayesian Temporal GNN")
+        st.graphviz_chart(res.dot_graph)
 
-    col1, col2 = st.columns(2)
-    with col1:
-        st.subheader("SHAP / Feature Importance")
+        st.markdown("### Graph Explainer / Pathway Importance")
+        st.dataframe(res.edge_xai_df, use_container_width=True)
+
+        st.markdown("### Marginal Effects on Successor Variables (Prioritized Edges)")
+        st.caption(
+            "Model-implied marginal effect of shifting a parent variable u on its direct successor v "
+            "(+1 standard deviation in standardized units and Δv/Δu in original indicator units)."
+        )
+        if not res.marginal_effects_df.empty:
+            if (
+                "Successor Edge" in res.marginal_effects_df.columns
+                and "Std. Marginal Effect (+1σ u -> Δv)" in res.marginal_effects_df.columns
+            ):
+                st.bar_chart(
+                    res.marginal_effects_df.set_index("Successor Edge")[
+                        "Std. Marginal Effect (+1σ u -> Δv)"
+                    ]
+                )
+            st.dataframe(res.marginal_effects_df, use_container_width=True, hide_index=True)
+        else:
+            st.info("No directed successor edges available to compute marginal effects.")
+
+    with tab_shap:
+        st.markdown("### SHAP / Feature Importance")
         if not res.shap_df.empty and "Attribution Score" in res.shap_df.columns:
             st.bar_chart(res.shap_df["Attribution Score"])
         st.dataframe(res.shap_df, use_container_width=True)
-    with col2:
-        st.subheader("Graph Explainer / Pathway Importance")
-        st.dataframe(res.edge_xai_df, use_container_width=True)
 
-    st.subheader("Marginal Effects on Successor Variables (Prioritized Edges)")
-    st.caption(
-        "Model-implied marginal effect of shifting a parent variable u on its direct successor v "
-        "(+1 standard deviation in standardized units and Δv/Δu in original indicator units), "
-        "prioritizing core causal and top-ranked variables first."
-    )
-    if not res.marginal_effects_df.empty:
-        if "Successor Edge" in res.marginal_effects_df.columns and "Std. Marginal Effect (+1σ u -> Δv)" in res.marginal_effects_df.columns:
-            st.bar_chart(
-                res.marginal_effects_df.set_index("Successor Edge")["Std. Marginal Effect (+1σ u -> Δv)"]
-            )
-        st.dataframe(res.marginal_effects_df, use_container_width=True, hide_index=True)
-    else:
-        st.info("No directed successor edges available to compute marginal effects.")
-
-    with st.expander("Diagnostics, Provenance & Aligned Data"):
+    with tab_data:
+        st.markdown("### Data Provenance, Region & Sample Counts")
         st.dataframe(res.provenance_df, use_container_width=True)
+        st.markdown("### Alignment & Statistical Diagnostics")
         st.dataframe(res.diagnostics_df, use_container_width=True)
         if not res.timeseries.empty:
+            st.markdown("### Aligned Time Series")
             st.line_chart(res.timeseries)
