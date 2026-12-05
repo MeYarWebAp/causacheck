@@ -86,11 +86,12 @@ class WorkflowResult:
 
 
 # ---------------------------------------------------------------------------
-# Secrets, LLM Client (Ollama + Gemini), Caches & Error Surfacing
+# Secrets, LLM Client (Groq + Ollama + Gemini), Caches & Error Surfacing
 # ---------------------------------------------------------------------------
 _LAST_LLM_ERROR: str | None = None
 _ACTIVE_PROVIDER_OVERRIDE: str | None = None
 _ACTIVE_OLLAMA_MODEL_OVERRIDE: str | None = None
+_ACTIVE_GROQ_MODEL_OVERRIDE: str | None = None
 _CLAIM_CACHE: dict[str, tuple[dict[str, Any], bool]] = {}
 _DOMAIN_CACHE: dict[tuple[str, str, str, str, str], DomainExpansionReport] = {}
 _WB_INDICATOR_CACHE: dict[str, list[dict[str, Any]]] = {}
@@ -111,14 +112,18 @@ def clear_llm_caches() -> None:
 def set_runtime_llm_config(
     provider: str | None = None,
     ollama_model: str | None = None,
+    groq_model: str | None = None,
 ) -> None:
-    global _ACTIVE_PROVIDER_OVERRIDE, _ACTIVE_OLLAMA_MODEL_OVERRIDE
+    global _ACTIVE_PROVIDER_OVERRIDE, _ACTIVE_OLLAMA_MODEL_OVERRIDE, _ACTIVE_GROQ_MODEL_OVERRIDE
     if provider is not None:
         p = provider.strip().lower()
         _ACTIVE_PROVIDER_OVERRIDE = None if p in ("", "default") else p
     if ollama_model is not None:
         m = ollama_model.strip()
         _ACTIVE_OLLAMA_MODEL_OVERRIDE = m or None
+    if groq_model is not None:
+        gm = groq_model.strip()
+        _ACTIVE_GROQ_MODEL_OVERRIDE = gm or None
 
 
 def _get_secret_or_env(name: str) -> str | None:
@@ -136,8 +141,18 @@ def _get_secret_or_env(name: str) -> str | None:
 def _get_llm_provider_mode() -> str:
     if _ACTIVE_PROVIDER_OVERRIDE:
         return _ACTIVE_PROVIDER_OVERRIDE
-    raw = (_get_secret_or_env("LLM_PROVIDER") or "auto").strip().lower()
-    return raw or "auto"
+    raw = (_get_secret_or_env("LLM_PROVIDER") or "groq").strip().lower()
+    return raw or "groq"
+
+
+def _get_groq_api_key() -> str | None:
+    return _get_secret_or_env("GROQ_API_KEY")
+
+
+def _get_groq_model(default: str = "openai/gpt-oss-20b") -> str:
+    if _ACTIVE_GROQ_MODEL_OVERRIDE:
+        return _ACTIVE_GROQ_MODEL_OVERRIDE
+    return _get_secret_or_env("GROQ_MODEL") or default
 
 
 def _get_ollama_base_url() -> str:
@@ -233,6 +248,81 @@ def _parse_json_payload(raw: str, source_label: str) -> tuple[dict[str, Any] | N
     if not isinstance(parsed, dict):
         return None, f"Parsed JSON from '{source_label}' was not a dict."
     return parsed, None
+
+
+def _invoke_groq_chat(
+    prompt: str,
+    model_name: str,
+    api_key: str,
+    json_mode: bool,
+    max_tokens: int,
+) -> tuple[str | None, str | None]:
+    payload: dict[str, Any] = {
+        "model": model_name,
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": max_tokens,
+        "temperature": 0.2,
+    }
+    if json_mode:
+        payload["response_format"] = {"type": "json_object"}
+
+    resp = requests.post(
+        "https://api.groq.com/openai/v1/chat/completions",
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        },
+        json=payload,
+        timeout=30.0,
+    )
+    if not resp.ok:
+        detail = resp.text.strip()[:300]
+        return None, f"Groq HTTP {resp.status_code} ({model_name}): {detail}"
+    data = resp.json()
+    choices = data.get("choices") or []
+    if not choices:
+        return None, f"Empty choices from Groq model '{model_name}'."
+    content = (((choices[0] or {}).get("message") or {}).get("content") or "").strip()
+    if not content:
+        return None, f"Empty response from Groq model '{model_name}'."
+    return content, None
+
+
+def _call_groq_json(
+    prompt: str,
+    model: str | None = None,
+    max_output_tokens: int = 1024,
+) -> tuple[dict[str, Any] | None, str | None]:
+    api_key = _get_groq_api_key()
+    if not api_key:
+        return None, "No GROQ_API_KEY found in Streamlit secrets or environment."
+    model_name = (model or "").strip() or _get_groq_model()
+    try:
+        raw, err = _invoke_groq_chat(
+            prompt, model_name, api_key, json_mode=True, max_tokens=max_output_tokens
+        )
+        if err or not raw:
+            return None, err or f"Groq JSON failed for '{model_name}'."
+        return _parse_json_payload(raw, f"groq:{model_name}")
+    except Exception as exc:
+        return None, f"Groq connection/error ({model_name}): {type(exc).__name__}: {exc}"
+
+
+def _call_groq_text(
+    prompt: str,
+    model: str | None = None,
+    max_output_tokens: int = 1024,
+) -> tuple[str | None, str | None]:
+    api_key = _get_groq_api_key()
+    if not api_key:
+        return None, "No GROQ_API_KEY found in Streamlit secrets or environment."
+    model_name = (model or "").strip() or _get_groq_model()
+    try:
+        return _invoke_groq_chat(
+            prompt, model_name, api_key, json_mode=False, max_tokens=max_output_tokens
+        )
+    except Exception as exc:
+        return None, f"Groq connection/error ({model_name}): {type(exc).__name__}: {exc}"
 
 
 def _invoke_ollama_chat(
@@ -417,6 +507,13 @@ def _call_llm_json(
 
     errors: list[str] = []
 
+    if mode == "groq":
+        parsed, err = _call_groq_json(prompt, max_output_tokens=max_output_tokens)
+        if parsed is not None:
+            return parsed, True
+        _LAST_LLM_ERROR = err or "Groq JSON call failed."
+        return None, False
+
     if mode in ("ollama", "auto"):
         parsed, err = _call_ollama_json(prompt, max_output_tokens=max_output_tokens)
         if parsed is not None:
@@ -451,6 +548,13 @@ def _call_llm_text(
         return None, False
 
     errors: list[str] = []
+
+    if mode == "groq":
+        txt, err = _call_groq_text(prompt, max_output_tokens=max_output_tokens)
+        if txt is not None:
+            return txt, True
+        _LAST_LLM_ERROR = err or "Groq text call failed."
+        return None, False
 
     if mode in ("ollama", "auto"):
         txt, err = _call_ollama_text(prompt, max_output_tokens=max_output_tokens)
@@ -685,7 +789,9 @@ def build_pipeline_stepper_dot(active_step: int = 1) -> str:
 # Step 1: Variable Extraction
 # ---------------------------------------------------------------------------
 def parse_claim(question: str) -> tuple[dict[str, Any], bool]:
-    prov_tag = f"{_get_llm_provider_mode()}:{_get_ollama_model()}:{_get_gemini_model()}"
+    prov_tag = (
+        f"{_get_llm_provider_mode()}:{_get_groq_model()}:{_get_ollama_model()}:{_get_gemini_model()}"
+    )
     norm_q = re.sub(r"\s+", " ", question.strip().lower())
     cache_key = f"{prov_tag}|{norm_q}"
     if cache_key in _CLAIM_CACHE:
@@ -801,7 +907,9 @@ def expand_domain_variables(
         extraction.depending_variable,
     )
     region = str(extraction.claim.get("region") or "WLD").strip()
-    prov_tag = f"{_get_llm_provider_mode()}:{_get_ollama_model()}:{_get_gemini_model()}"
+    prov_tag = (
+        f"{_get_llm_provider_mode()}:{_get_groq_model()}:{_get_ollama_model()}:{_get_gemini_model()}"
+    )
 
     domain_cache_key = (
         prov_tag,
@@ -1675,15 +1783,6 @@ def compute_marginal_effects(
     edge_xai_df: pd.DataFrame,
     top_k_edges: int | None = 8,
 ) -> pd.DataFrame:
-    """
-    Computes post-training marginal effects of each parent node u on its direct
-    successor node v along directed edges (u -> v):
-      - Standardized marginal effect: average change in v's predicted normalized
-        next-step value when u's propagated features are shifted by +1.0 std dev.
-      - Raw-unit marginal effect (dv / du): rescaled by std_v / std_u so users see
-        how much v changes per 1 unit increase in u in original data units.
-    Edges connected to key/high-importance nodes are prioritized first.
-    """
     idx_map = {nid: i for i, nid in enumerate(node_ids)}
     id_to_label = {n["id"]: n["label"] for n in node_specs}
     id_to_role = {n["id"]: str(n.get("role") or "") for n in node_specs}
