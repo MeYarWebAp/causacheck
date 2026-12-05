@@ -87,7 +87,7 @@ st.title("causacheck")
 st.caption(
     "Interactive flow: (1) Extract & confirm influencing/depending variables -> "
     "(2) Expand domain variables & draw domain DAG -> (3) Match metadata proxies & announce available-data DAG -> "
-    "(4) Train Temporal GNN, run SHAP & Graph Explainer (XAI), and translate to simple language."
+    "(4) Train Temporal GNN, compute marginal effects & XAI (SHAP + Graph Explainer), and translate to simple language."
 )
 
 _SESSION_DEFAULTS = {
@@ -371,6 +371,9 @@ if isinstance(res, WorkflowResult):
         st.rerun()
 
     st.subheader("Simple-Language Explanation of SHAP & Graph Explainer (XAI)")
+    st.caption(
+        f"Summary source: {'LLM Plain-Language Translation' if getattr(res, 'summary_llm_used', False) else 'Local Structured Summary (Fallback)'}"
+    )
     st.markdown(res.summary)
 
     if res.metrics:
@@ -392,6 +395,21 @@ if isinstance(res, WorkflowResult):
     with col2:
         st.subheader("Graph Explainer / Pathway Importance")
         st.dataframe(res.edge_xai_df, use_container_width=True)
+
+    st.subheader("Marginal Effects on Successor Variables (Prioritized Edges)")
+    st.caption(
+        "Model-implied marginal effect of shifting a parent variable u on its direct successor v "
+        "(+1 standard deviation in standardized units and Δv/Δu in original indicator units), "
+        "prioritizing core causal and top-ranked variables first."
+    )
+    if not res.marginal_effects_df.empty:
+        if "Successor Edge" in res.marginal_effects_df.columns and "Std. Marginal Effect (+1σ u -> Δv)" in res.marginal_effects_df.columns:
+            st.bar_chart(
+                res.marginal_effects_df.set_index("Successor Edge")["Std. Marginal Effect (+1σ u -> Δv)"]
+            )
+        st.dataframe(res.marginal_effects_df, use_container_width=True, hide_index=True)
+    else:
+        st.info("No directed successor edges available to compute marginal effects.")
 
     with st.expander("Diagnostics, Provenance & Aligned Data"):
         st.dataframe(res.provenance_df, use_container_width=True)

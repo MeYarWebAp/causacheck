@@ -76,9 +76,11 @@ class WorkflowResult:
     metrics: dict[str, Any] = field(default_factory=dict)
     shap_df: pd.DataFrame = field(default_factory=pd.DataFrame)
     edge_xai_df: pd.DataFrame = field(default_factory=pd.DataFrame)
+    marginal_effects_df: pd.DataFrame = field(default_factory=pd.DataFrame)
     sensitivity_df: pd.DataFrame = field(default_factory=pd.DataFrame)
     scope_summary: dict[str, Any] = field(default_factory=dict)
     summary: str = ""
+    summary_llm_used: bool = False
     data_source_note: str = ""
     llm_used: bool = False
 
@@ -511,7 +513,7 @@ _BANNED_STANDALONE_LABELS = {
 
 
 def _clean_noun_phrase(raw_val: Any, fallback_phrase: str) -> str:
-    cleaned = re.sub(r"\s+", " ", str(raw_val or "")).strip(" \t\r\n\"'.,?!")
+    cleaned = re.sub(r"\s+", " ", str(raw_val or "")).strip(" \t\r\n\"\x27.,?!")
     if not cleaned or cleaned.lower() in _BANNED_STANDALONE_LABELS:
         return fallback_phrase
     return cleaned
@@ -684,7 +686,8 @@ def build_pipeline_stepper_dot(active_step: int = 1) -> str:
 # ---------------------------------------------------------------------------
 def parse_claim(question: str) -> tuple[dict[str, Any], bool]:
     prov_tag = f"{_get_llm_provider_mode()}:{_get_ollama_model()}:{_get_gemini_model()}"
-    cache_key = f"{prov_tag}|{re.sub(r'\\s+', ' ', question.strip().lower())}"
+    norm_q = re.sub(r"\s+", " ", question.strip().lower())
+    cache_key = f"{prov_tag}|{norm_q}"
     if cache_key in _CLAIM_CACHE:
         cached_claim, cached_llm = _CLAIM_CACHE[cache_key]
         return dict(cached_claim), cached_llm
@@ -1438,7 +1441,7 @@ def fetch_and_align_data(
     }
     if len(real_labels) >= 2 and not aligned_df.empty:
         note = (
-            f"Fetched {len(real_labels)} real series ({', '.join(real_labels)}) with "
+            f"Fetched {len(real_labels)} real series ({f', '.join(real_labels)}) with "
             f"{len(aligned_df)} aligned time steps for cohort {region}."
         )
     else:
@@ -1562,8 +1565,8 @@ def discover_proxies_and_available_dag(
     announcement_text = "\n".join([
         "### Available Data & Data-Limited DAG Announcement",
         f"- **Cohort:** {cohort_str}",
-        f"- **Variables With Available Real Data ({len(avail_labels)}):** {', '.join(avail_labels) if avail_labels else 'None'}",
-        f"- **Domain DAG Variables Without Available Real Data ({len(missing_labels)}):** {', '.join(missing_labels) if missing_labels else 'None'}",
+        f"- **Variables With Available Real Data ({len(avail_labels)}):** {f', '.join(avail_labels) if avail_labels else 'None'}",
+        f"- **Domain DAG Variables Without Available Real Data ({len(missing_labels)}):** {f', '.join(missing_labels) if missing_labels else 'None'}",
         "- **DAG Scope Rule:** The Available-Data DAG below is restricted **only** to variables with confirmed available data.",
         f"- **Data Note:** {data_note}",
         "",
@@ -1591,7 +1594,7 @@ def discover_proxies_and_available_dag(
 
 
 # ---------------------------------------------------------------------------
-# Steps 5–9: Diagnostics, Temporal GNN, SHAP, Graph Explainer & Translation
+# Steps 5–9: Diagnostics, Temporal GNN, Marginal Effects, XAI & Translation
 # ---------------------------------------------------------------------------
 def compute_alignment_diagnostics(
     df: pd.DataFrame, node_specs: list[dict[str, Any]]
@@ -1658,13 +1661,145 @@ def _build_temporal_graph_features(
     return np.vstack(x_rows), np.vstack(y_rows)
 
 
+def compute_marginal_effects(
+    norm_mat: np.ndarray,
+    means: np.ndarray,
+    stds: np.ndarray,
+    node_ids: list[str],
+    node_specs: list[dict[str, Any]],
+    edges: list[tuple[str, str, str]],
+    W: np.ndarray,
+    X_test: np.ndarray,
+    usable_lag: int,
+    shap_df: pd.DataFrame,
+    edge_xai_df: pd.DataFrame,
+    top_k_edges: int | None = 8,
+) -> pd.DataFrame:
+    """
+    Computes post-training marginal effects of each parent node u on its direct
+    successor node v along directed edges (u -> v):
+      - Standardized marginal effect: average change in v's predicted normalized
+        next-step value when u's propagated features are shifted by +1.0 std dev.
+      - Raw-unit marginal effect (dv / du): rescaled by std_v / std_u so users see
+        how much v changes per 1 unit increase in u in original data units.
+    Edges connected to key/high-importance nodes are prioritized first.
+    """
+    idx_map = {nid: i for i, nid in enumerate(node_ids)}
+    id_to_label = {n["id"]: n["label"] for n in node_specs}
+    id_to_role = {n["id"]: str(n.get("role") or "") for n in node_specs}
+    feat_per_node = usable_lag + 3
+
+    key_labels: set[str] = set()
+    for s in node_specs:
+        if str(s.get("role") or "") in {"Treatment", "Outcome"}:
+            key_labels.add(str(s.get("label") or ""))
+    if not shap_df.empty:
+        key_labels.update(str(idx) for idx in shap_df.head(3).index)
+
+    edge_sens_lookup: dict[str, float] = {}
+    if not edge_xai_df.empty:
+        for _, r in edge_xai_df.iterrows():
+            edge_sens_lookup[str(r.get("Edge", ""))] = float(
+                r.get("Edge Sensitivity (|Δ Pred|)", 0.0)
+            )
+
+    def _edge_priority_key(edge_tuple: tuple[str, str, str]) -> tuple[int, float]:
+        u, v, _ = edge_tuple
+        u_lbl = id_to_label.get(u, u)
+        v_lbl = id_to_label.get(v, v)
+        u_role = id_to_role.get(u, "")
+        v_role = id_to_role.get(v, "")
+        tier = 0
+        if u_role == "Treatment" or v_role == "Outcome":
+            tier = 2
+        elif u_lbl in key_labels or v_lbl in key_labels:
+            tier = 1
+        sens = edge_sens_lookup.get(f"{u} -> {v}", 0.0)
+        return (tier, sens)
+
+    ordered_edges = sorted(edges, key=_edge_priority_key, reverse=True)
+    if top_k_edges is not None and top_k_edges > 0:
+        ordered_edges = ordered_edges[:top_k_edges]
+
+    base_preds_norm = X_test @ W
+    delta_std = 1.0
+
+    rows: list[dict[str, Any]] = []
+    for rank_idx, (u, v, role) in enumerate(ordered_edges, start=1):
+        if u not in idx_map or v not in idx_map:
+            continue
+        u_i = idx_map[u]
+        v_i = idx_map[v]
+
+        X_pert = X_test.copy()
+        u_slice = slice(u_i * feat_per_node, (u_i + 1) * feat_per_node)
+        X_pert[:, u_slice] = X_pert[:, u_slice] + delta_std
+
+        pert_preds_norm = X_pert @ W
+        std_eff = float(np.mean(pert_preds_norm[:, v_i] - base_preds_norm[:, v_i])) / delta_std
+
+        u_std = float(stds[0, u_i]) if abs(float(stds[0, u_i])) > 1e-8 else 1.0
+        v_std = float(stds[0, v_i]) if abs(float(stds[0, v_i])) > 1e-8 else 1.0
+        raw_eff = std_eff * (v_std / u_std)
+
+        if abs(std_eff) < 1e-4:
+            direction = "~0 (Neutral)"
+        elif std_eff > 0:
+            direction = "+ (Positive)"
+        else:
+            direction = "- (Negative)"
+
+        u_lbl = id_to_label.get(u, u)
+        v_lbl = id_to_label.get(v, v)
+        tier, sens = _edge_priority_key((u, v, role))
+        focus_tag = "Core Causal / Top-Ranked" if tier >= 1 else "Supporting DAG Edge"
+
+        rows.append({
+            "Priority": rank_idx,
+            "Successor Edge": f"{u_lbl} -> {v_lbl}",
+            "Parent (Influencing)": u_lbl,
+            "Successor (Target)": v_lbl,
+            "Channel / Role": role,
+            "Focus Tier": focus_tag,
+            "Std. Marginal Effect (+1σ u -> Δv)": round(std_eff, 5),
+            "Raw Marginal Effect (Δv / Δu)": round(raw_eff, 5),
+            "Direction": direction,
+            "Edge Sensitivity": round(sens, 6),
+        })
+
+    if not rows:
+        return pd.DataFrame(
+            columns=[
+                "Priority",
+                "Successor Edge",
+                "Parent (Influencing)",
+                "Successor (Target)",
+                "Channel / Role",
+                "Focus Tier",
+                "Std. Marginal Effect (+1σ u -> Δv)",
+                "Raw Marginal Effect (Δv / Δu)",
+                "Direction",
+                "Edge Sensitivity",
+            ]
+        )
+
+    df_me = pd.DataFrame(rows)
+    df_me = df_me.sort_values(
+        by=["Priority", "Std. Marginal Effect (+1σ u -> Δv)"],
+        key=lambda col: col.abs() if pd.api.types.is_numeric_dtype(col) else col,
+        ascending=[True, False],
+    ).reset_index(drop=True)
+    df_me["Priority"] = range(1, len(df_me) + 1)
+    return df_me
+
+
 def train_gnn_and_explain(
     df: pd.DataFrame,
     node_specs: list[dict[str, Any]],
     edges: list[tuple[str, str, str]],
     seq_len: int = 4,
     epochs: int = 120,
-) -> tuple[dict[str, Any], pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+) -> tuple[dict[str, Any], pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     node_ids = [n["id"] for n in node_specs if n["id"] in df.columns]
     if len(node_ids) < 2:
         node_ids = list(df.columns)
@@ -1760,6 +1895,21 @@ def train_gnn_and_explain(
     if not edge_xai_df.empty:
         edge_xai_df = edge_xai_df.sort_values("Edge Sensitivity (|Δ Pred|)", ascending=False).reset_index(drop=True)
 
+    marginal_effects_df = compute_marginal_effects(
+        norm_mat=norm_mat,
+        means=means,
+        stds=stds,
+        node_ids=node_ids,
+        node_specs=node_specs,
+        edges=edges,
+        W=W,
+        X_test=X_test,
+        usable_lag=usable_lag,
+        shap_df=shap_df,
+        edge_xai_df=edge_xai_df,
+        top_k_edges=8,
+    )
+
     sensitivity_df = pd.DataFrame(sens_rows)
     metrics = {
         "test_rmse": round(rmse, 4),
@@ -1769,7 +1919,7 @@ def train_gnn_and_explain(
         "train_samples": int(len(X_train)),
         "test_samples": int(len(X_test)),
     }
-    return metrics, shap_df, edge_xai_df, sensitivity_df
+    return metrics, shap_df, edge_xai_df, marginal_effects_df, sensitivity_df
 
 
 def compute_shap_and_graph_explainer(
@@ -1778,8 +1928,8 @@ def compute_shap_and_graph_explainer(
     edges: list[tuple[str, str, str]],
     seq_len: int = 4,
     epochs: int = 120,
-) -> tuple[dict[str, Any], pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    metrics, shap_df, edge_xai_df, sensitivity_df = train_gnn_and_explain(
+) -> tuple[dict[str, Any], pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    metrics, shap_df, edge_xai_df, marginal_effects_df, sensitivity_df = train_gnn_and_explain(
         df, node_specs, edges, seq_len=seq_len, epochs=epochs
     )
 
@@ -1801,8 +1951,10 @@ def compute_shap_and_graph_explainer(
             "Graph Explainer Importance": r.get("Edge Sensitivity (|Δ Pred|)", 0.0),
         })
     graph_explainer_df = pd.DataFrame(graph_exp_rows)
-    metrics["xai_method"] = "SHAP / Permutation Attribution + Graph Explainer Edge Sensitivity"
-    return metrics, shap_df, graph_explainer_df, edge_xai_df, sensitivity_df
+    metrics["xai_method"] = (
+        "SHAP / Permutation Attribution + Graph Explainer Edge Sensitivity + Marginal Effects"
+    )
+    return metrics, shap_df, graph_explainer_df, edge_xai_df, marginal_effects_df, sensitivity_df
 
 
 def translate_xai_to_simple_language(
@@ -1815,6 +1967,7 @@ def translate_xai_to_simple_language(
     scope_summary: dict[str, Any],
     metrics: dict[str, Any],
     data_note: str,
+    marginal_effects_df: pd.DataFrame | None = None,
 ) -> tuple[str, bool]:
     top_factor = str(shap_df.index[0]) if not shap_df.empty else "the main influencing factor"
     top_factor_score = float(shap_df.iloc[0]["Attribution Score"]) if not shap_df.empty else 0.0
@@ -1830,6 +1983,20 @@ def translate_xai_to_simple_language(
         else 0.0
     )
 
+    me_bullet = ""
+    top_me_summary = "none computed"
+    if marginal_effects_df is not None and not marginal_effects_df.empty:
+        top_me_row = marginal_effects_df.iloc[0]
+        me_edge = str(top_me_row.get("Successor Edge", ""))
+        me_std = float(top_me_row.get("Std. Marginal Effect (+1σ u -> Δv)", 0.0))
+        me_raw = float(top_me_row.get("Raw Marginal Effect (Δv / Δu)", 0.0))
+        me_dir = str(top_me_row.get("Direction", ""))
+        top_me_summary = f"{me_edge}: std_effect={me_std:+.4f}, raw_effect={me_raw:+.4f} ({me_dir})"
+        me_bullet = (
+            f"- **Successor Marginal Effect:** Nudging **{me_edge}** shifts the successor variable in the "
+            f"**{me_dir}** direction (**{me_std:+.4f}** standardized / **{me_raw:+.4f}** raw units per unit change).\n"
+        )
+
     inf_var = claim.get("influencing_variable") or claim.get("treatment") or "Influencing Variable"
     dep_var = claim.get("depending_variable") or claim.get("outcome") or "Depending Variable"
     cohort = scope_summary.get("cohort", "Available Cohort")
@@ -1843,24 +2010,27 @@ def translate_xai_to_simple_language(
         f"(SHAP attribution score: **{top_factor_score:.4f}**).\n"
         f"- **Strongest Connection Path (Graph Explainer):** The pathway **{top_path}** mattered most when testing how "
         f"links in the graph affect predictions (graph explainer importance: **{top_path_score:.4f}**).\n"
+        f"{me_bullet}"
         f"- **How Reliable & Careful We Should Be:** Typical prediction error was **{metrics.get('test_rmse')}** (test RMSE). "
         f"{data_note} Remember: moving together over time in historical data shows a strong pattern, not guaranteed proof of direct causation."
     )
 
-    use_llm = (_get_secret_or_env("USE_LLM_SUMMARY") or "").lower() in {"1", "true", "yes"}
-    if not use_llm:
+    flag = (_get_secret_or_env("USE_LLM_SUMMARY") or "true").strip().lower()
+    if flag in {"0", "false", "no", "off"}:
         return simple_text, False
 
     prompt = (
-        "Translate these Temporal GNN, SHAP (feature importance), and Graph Explainer (pathway importance) "
-        "results into clear, simple, everyday language for a general reader with no technical background. "
-        "Put technical terms or numbers in parentheses (...).\n"
+        "You are explaining data analysis results to an everyday reader with no statistics or machine learning background. "
+        "Write a clear, warm, concise summary in plain language. Do not invent numbers—only use the figures provided below. "
+        "Explain technical terms briefly in parentheses when used, and remind the reader gently that patterns in "
+        "historical data do not by themselves prove direct cause and effect.\n\n"
         f"User Question: {question}\n"
         f"Influencing Variable: {inf_var} | Depending Variable: {dep_var}\n"
         f"Available Data Variables: {avail_vars} | Cohort: {cohort}\n"
-        f"Top SHAP Factor: {top_factor} (score: {top_factor_score:.4f})\n"
-        f"Top Graph Explainer Pathway: {top_path} (importance: {top_path_score:.4f})\n"
-        f"Forecast Error (RMSE): {metrics.get('test_rmse')}\n"
+        f"Top SHAP Factor: {top_factor} (attribution score: {top_factor_score:.4f})\n"
+        f"Top Graph Explainer Pathway: {top_path} (importance score: {top_path_score:.4f})\n"
+        f"Top Successor Marginal Effect: {top_me_summary}\n"
+        f"Typical Forecast Error (test RMSE): {metrics.get('test_rmse')}\n"
         f"Data Note: {data_note}"
     )
     llm_txt, ok = _call_llm_text(prompt, max_output_tokens=1024)
@@ -1904,10 +2074,15 @@ def run_gnn_xai_and_translation(
     )
 
     log(7, "Step 7/9 — Training Temporal GNN on the Available-Data DAG...")
-    log(8, "Step 8/9 — Computing SHAP & Graph Explainer (XAI)...")
-    metrics, shap_df, graph_explainer_df, edge_xai_df, sensitivity_df = compute_shap_and_graph_explainer(
-        sub_ts, specs, edges
-    )
+    log(8, "Step 8/9 — Computing SHAP, Graph Explainer & Successor Marginal Effects (XAI)...")
+    (
+        metrics,
+        shap_df,
+        graph_explainer_df,
+        edge_xai_df,
+        marginal_effects_df,
+        sensitivity_df,
+    ) = compute_shap_and_graph_explainer(sub_ts, specs, edges)
 
     log(9, "Step 9/9 — Translating XAI results into simple everyday language...")
     simple_summary, llm_trans_used = translate_xai_to_simple_language(
@@ -1920,6 +2095,7 @@ def run_gnn_xai_and_translation(
         avail_report.scope_summary,
         metrics,
         avail_report.data_source_note,
+        marginal_effects_df=marginal_effects_df,
     )
 
     combined_catalog = pd.concat(
@@ -1940,9 +2116,11 @@ def run_gnn_xai_and_translation(
         metrics=metrics,
         shap_df=shap_df,
         edge_xai_df=graph_explainer_df if not graph_explainer_df.empty else edge_xai_df,
+        marginal_effects_df=marginal_effects_df,
         sensitivity_df=sensitivity_df,
         scope_summary=avail_report.scope_summary,
         summary=simple_summary,
+        summary_llm_used=llm_trans_used,
         data_source_note=avail_report.data_source_note,
         llm_used=avail_report.llm_used or llm_trans_used,
     )
