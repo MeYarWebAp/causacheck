@@ -48,9 +48,10 @@ def _cached_gnn_xai_run(
     node_ids_tuple: tuple[str, ...],
     edges_tuple: tuple[tuple[str, str, str], ...],
     ts_signature: tuple[tuple[str, float, float], ...],
+    epochs: int,
     avail_report_obj: object,
 ) -> WorkflowResult | None:
-    return run_gnn_xai_and_translation(avail_report_obj, confirmed=True)  # type: ignore[arg-type]
+    return run_gnn_xai_and_translation(avail_report_obj, confirmed=True, epochs=epochs)  # type: ignore[arg-type]
 
 
 st.set_page_config(
@@ -87,6 +88,14 @@ with st.sidebar:
         help="Must be pulled in Ollama (e.g., llama3.2, gemma3:4b, qwen3.5:9b)",
         key="ollama_model_input",
     )
+    gnn_epochs_input = st.slider(
+        "Bayesian GNN Epochs",
+        min_value=20,
+        max_value=300,
+        value=120,
+        step=20,
+        key="gnn_epochs_slider",
+    )
     if st.button("Clear LLM Cache", key="btn_clear_llm_cache"):
         clear_llm_caches()
         st.success("Cleared cached LLM outputs.")
@@ -101,7 +110,7 @@ st.title("causacheck")
 st.caption(
     "Interactive flow: (1) Extract & confirm influencing/depending variables -> "
     "(2) Expand domain variables & draw domain DAG -> (3) Match metadata proxies & announce available-data DAG -> "
-    "(4) Train Temporal GNN, compute marginal effects & XAI (SHAP + Graph Explainer), and translate to simple language."
+    "(4) Train Bayesian Temporal GNN with uncertainty, compute marginal effects & XAI (SHAP + Graph Explainer), and translate to simple language."
 )
 
 _SESSION_DEFAULTS = {
@@ -318,24 +327,33 @@ if avail is not None and st.session_state["workflow_result"] is None:
     with col_train:
         if not can_train:
             st.warning(
-                "Fewer than 2 variables have confirmed available real data, so the Temporal GNN "
+                "Fewer than 2 variables have confirmed available real data, so the Bayesian Temporal GNN "
                 "cannot be trained on an available-data DAG."
             )
         elif st.button(
-            "Yes, I Agree — Train Temporal GNN, Run SHAP & Graph Explainer, and Translate",
+            "Yes, I Agree — Train Bayesian Temporal GNN, Run SHAP & Graph Explainer, and Translate",
             type="primary",
             key="btn_run_step5_9",
         ):
             st.session_state["last_error"] = None
             try:
                 prog = st.progress(4 / 9.0)
-                status = st.status("Training Temporal GNN & running XAI...", expanded=True)
+                status = st.status("Training Bayesian Temporal GNN & running XAI...", expanded=True)
+                live_epoch_chart = st.empty()
                 t0 = _time.monotonic()
 
                 def _on_gnn_prog(step_num: int, msg: str) -> None:
                     prog.progress(min(max(step_num / 9.0, 0.0), 1.0))
                     status.write(f"[{_time.monotonic() - t0:.1f}s] {msg}")
                     stepper.graphviz_chart(build_pipeline_stepper_dot(active_step=step_num))
+
+                def _on_epoch_step(ep: int, total_ep: int, hist_df) -> None:
+                    frac = 6.5 / 9.0 + (ep / max(1, total_ep)) * (1.5 / 9.0)
+                    prog.progress(min(max(frac, 0.0), 1.0))
+                    if hist_df is not None and not hist_df.empty and "Epoch" in hist_df.columns:
+                        live_epoch_chart.line_chart(
+                            hist_df.set_index("Epoch")[["Train RMSE", "Test RMSE"]]
+                        )
 
                 ts_df = avail.timeseries_df
                 ts_sig = tuple(
@@ -355,15 +373,22 @@ if avail is not None and st.session_state["workflow_result"] is None:
                     node_ids_tuple=tuple(s["id"] for s in avail.available_node_specs),
                     edges_tuple=tuple(avail.available_dag_edges),
                     ts_signature=ts_sig,
+                    epochs=int(gnn_epochs_input),
                     avail_report_obj=avail,
                 )
                 if res is None:
-                    res = run_gnn_xai_and_translation(avail, confirmed=True, progress_cb=_on_gnn_prog)
+                    res = run_gnn_xai_and_translation(
+                        avail,
+                        confirmed=True,
+                        epochs=int(gnn_epochs_input),
+                        progress_cb=_on_gnn_prog,
+                        epoch_cb=_on_epoch_step,
+                    )
 
                 st.session_state["workflow_result"] = res
                 prog.progress(1.0)
                 status.update(
-                    label="Completed Temporal GNN, SHAP & Graph Explainer, and simple-language translation",
+                    label="Completed Bayesian Temporal GNN, SHAP & Graph Explainer, and simple-language translation",
                     state="complete",
                     expanded=False,
                 )
@@ -396,10 +421,31 @@ if isinstance(res, WorkflowResult):
         m_cols[1].metric("Test MAE", str(res.metrics.get("test_mae", "—")))
         mape_val = res.metrics.get("test_mape_pct")
         m_cols[2].metric("Test MAPE (%)", f"{mape_val}%" if mape_val is not None else "—")
-        m_cols[3].metric("Lag Window", str(res.metrics.get("seq_len", "—")))
-        m_cols[4].metric("Test Samples", str(res.metrics.get("test_samples", "—")))
+        m_cols[3].metric("Epistemic Std", str(res.metrics.get("epistemic_std", "—")))
+        m_cols[4].metric("Aleatoric Std", str(res.metrics.get("aleatoric_std", "—")))
 
-    st.subheader("Available-Data DAG Used in Temporal GNN")
+    if not res.epoch_history_df.empty:
+        st.subheader("Bayesian GNN Training Epochs")
+        st.caption(
+            "Progression across training epochs: RMSE tracks fit error while Epistemic Std (scarce-data model uncertainty) "
+            "and Aleatoric Std (data noise) capture predictive uncertainty."
+        )
+        ep_c1, ep_c2 = st.columns(2)
+        with ep_c1:
+            st.markdown("**RMSE Across Epochs**")
+            st.line_chart(res.epoch_history_df.set_index("Epoch")[["Train RMSE", "Test RMSE"]])
+        with ep_c2:
+            st.markdown("**Uncertainty Across Epochs**")
+            st.line_chart(
+                res.epoch_history_df.set_index("Epoch")[["Epistemic Std", "Aleatoric Std"]]
+            )
+        st.dataframe(res.epoch_history_df, use_container_width=True, hide_index=True)
+
+    if not res.uncertainty_df.empty:
+        st.subheader("Epistemic vs. Aleatoric Uncertainty by Variable")
+        st.dataframe(res.uncertainty_df, use_container_width=True, hide_index=True)
+
+    st.subheader("Available-Data DAG Used in Bayesian Temporal GNN")
     st.graphviz_chart(res.dot_graph)
 
     col1, col2 = st.columns(2)
