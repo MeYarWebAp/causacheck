@@ -4,6 +4,7 @@ from dataclasses import dataclass, field
 import json
 import math
 import os
+import random
 import re
 import time
 from typing import Any, Callable
@@ -83,7 +84,7 @@ class WorkflowResult:
 
 
 # ---------------------------------------------------------------------------
-# Secrets, LLM Client, Caches & Error Surfacing
+# Secrets, LLM Client, Retry/Backoff, Caches & Error Surfacing
 # ---------------------------------------------------------------------------
 _LAST_LLM_ERROR: str | None = None
 _CLAIM_CACHE: dict[str, tuple[dict[str, Any], bool]] = {}
@@ -136,6 +137,40 @@ def _is_quota_error(exc: Exception) -> bool:
     return "429" in msg or "RESOURCE_EXHAUSTED" in msg or "quota" in msg.lower()
 
 
+def _is_transient_unavailable(exc: Exception) -> bool:
+    msg = str(exc)
+    return (
+        "503" in msg
+        or "UNAVAILABLE" in msg
+        or "high demand" in msg.lower()
+        or "temporarily unavailable" in msg.lower()
+    )
+
+
+def _call_with_retry(
+    fn: Callable[[], tuple[Any, str | None]],
+    max_retries: int = 3,
+    base_delay: float = 1.5,
+) -> tuple[Any, str | None, bool]:
+    last_err: str | None = None
+    for attempt in range(max_retries + 1):
+        try:
+            res, err = fn()
+            if res is not None:
+                return res, None, False
+            last_err = err
+            return None, last_err, False
+        except Exception as exc:
+            last_err = f"{type(exc).__name__}: {exc}"
+            if _is_transient_unavailable(exc) and attempt < max_retries:
+                sleep_for = base_delay * (2 ** attempt) + random.uniform(0.1, 0.6)
+                time.sleep(sleep_for)
+                continue
+            should_try_fallback = _is_quota_error(exc) or _is_transient_unavailable(exc)
+            return None, last_err, should_try_fallback
+    return None, last_err, False
+
+
 def _invoke_gemini_json_once(
     prompt: str,
     model_name: str,
@@ -182,34 +217,49 @@ def _call_gemini_json(
         return None, False
 
     primary_model = (model or "").strip() or _get_gemini_model()
-    try:
-        parsed, err = _invoke_gemini_json_once(prompt, primary_model, api_key, max_output_tokens)
-        if parsed is not None:
-            return parsed, True
-        _LAST_LLM_ERROR = err
+    parsed, err, should_try_fallback = _call_with_retry(
+        lambda: _invoke_gemini_json_once(prompt, primary_model, api_key, max_output_tokens)
+    )
+    if parsed is not None:
+        return parsed, True
+
+    fallback_model = _get_gemini_fallback_model()
+    if should_try_fallback and fallback_model:
+        fb_parsed, fb_err, _ = _call_with_retry(
+            lambda: _invoke_gemini_json_once(prompt, fallback_model, api_key, max_output_tokens),
+            max_retries=2,
+            base_delay=1.0,
+        )
+        if fb_parsed is not None:
+            return fb_parsed, True
+        _LAST_LLM_ERROR = (
+            f"Primary ({primary_model}) failed [{err}]; fallback ({fallback_model}) failed [{fb_err}]"
+        )
         return None, False
-    except Exception as exc:
-        primary_err = f"{type(exc).__name__}: {exc}"
-        fallback_model = _get_gemini_fallback_model()
-        if _is_quota_error(exc) and fallback_model:
-            try:
-                parsed, fb_err = _invoke_gemini_json_once(
-                    prompt, fallback_model, api_key, max_output_tokens
-                )
-                if parsed is not None:
-                    return parsed, True
-                _LAST_LLM_ERROR = (
-                    f"Primary ({primary_model}) hit quota; fallback ({fallback_model}) failed: {fb_err}"
-                )
-                return None, False
-            except Exception as fb_exc:
-                _LAST_LLM_ERROR = (
-                    f"Primary ({primary_model}) hit quota; fallback ({fallback_model}) raised "
-                    f"{type(fb_exc).__name__}: {fb_exc}"
-                )
-                return None, False
-        _LAST_LLM_ERROR = primary_err
-        return None, False
+
+    _LAST_LLM_ERROR = err
+    return None, False
+
+
+def _invoke_gemini_text_once(
+    prompt: str,
+    model_name: str,
+    api_key: str,
+    max_output_tokens: int,
+) -> tuple[str | None, str | None]:
+    from google import genai
+    from google.genai import types
+
+    client = genai.Client(api_key=api_key)
+    response = client.models.generate_content(
+        model=model_name,
+        contents=prompt,
+        config=types.GenerateContentConfig(max_output_tokens=max_output_tokens),
+    )
+    txt = (getattr(response, "text", None) or "").strip()
+    if not txt:
+        return None, f"Empty text response from model '{model_name}'."
+    return txt, None
 
 
 def _call_gemini_text(
@@ -227,25 +277,29 @@ def _call_gemini_text(
         )
         return None, False
 
-    resolved_model = (model or "").strip() or _get_gemini_model()
-    try:
-        from google import genai
-        from google.genai import types
-
-        client = genai.Client(api_key=api_key)
-        response = client.models.generate_content(
-            model=resolved_model,
-            contents=prompt,
-            config=types.GenerateContentConfig(max_output_tokens=max_output_tokens),
-        )
-        txt = (getattr(response, "text", None) or "").strip()
-        if not txt:
-            _LAST_LLM_ERROR = f"Empty text response from model '{resolved_model}'."
-            return None, False
+    primary_model = (model or "").strip() or _get_gemini_model()
+    txt, err, should_try_fallback = _call_with_retry(
+        lambda: _invoke_gemini_text_once(prompt, primary_model, api_key, max_output_tokens)
+    )
+    if txt is not None:
         return txt, True
-    except Exception as exc:
-        _LAST_LLM_ERROR = f"{type(exc).__name__}: {exc}"
+
+    fallback_model = _get_gemini_fallback_model()
+    if should_try_fallback and fallback_model:
+        fb_txt, fb_err, _ = _call_with_retry(
+            lambda: _invoke_gemini_text_once(prompt, fallback_model, api_key, max_output_tokens),
+            max_retries=2,
+            base_delay=1.0,
+        )
+        if fb_txt is not None:
+            return fb_txt, True
+        _LAST_LLM_ERROR = (
+            f"Primary ({primary_model}) failed [{err}]; fallback ({fallback_model}) failed [{fb_err}]"
+        )
         return None, False
+
+    _LAST_LLM_ERROR = err
+    return None, False
 
 
 # ---------------------------------------------------------------------------
@@ -802,7 +856,6 @@ def _load_world_bank_catalog_slice() -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = list(_SEED_INDICATORS)
     seen_ids = {x["id"].upper() for x in items}
     try:
-        # Fetch top WDI indicators (source=2 is World Development Indicators)
         resp = requests.get(
             "https://api.worldbank.org/v2/source/2/indicator",
             params={"format": "json", "per_page": 250},
@@ -905,7 +958,6 @@ def discover_catalog_candidates(claim: dict[str, Any]) -> tuple[list[dict[str, A
                 seen_keys.add(key)
                 candidates.append(row)
 
-    # Always include curated WDI seed indicators in candidate pool so common macro/demographic concepts never miss
     for seed in _SEED_INDICATORS:
         key = (seed["source"].lower(), seed["id"].lower())
         if key not in seen_keys:
