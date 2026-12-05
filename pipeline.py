@@ -91,6 +91,7 @@ _DOMAIN_CACHE: dict[tuple[str, str, str, str], DomainExpansionReport] = {}
 _WB_INDICATOR_CACHE: dict[str, list[dict[str, Any]]] = {}
 _WB_SERIES_CACHE: dict[tuple[str, str], pd.Series] = {}
 _FRED_SERIES_CACHE: dict[tuple[str, str], pd.Series] = {}
+_WB_CATALOG_CACHE: list[dict[str, Any]] | None = None
 
 
 def get_last_llm_error() -> str | None:
@@ -736,7 +737,7 @@ Respond strictly as JSON:
 
 
 # ---------------------------------------------------------------------------
-# Steps 3–4: Real Catalog Search (World Bank + Optional FRED) & Alignment
+# Steps 3–4: Multi-Candidate Concept Search & Verified Data Alignment
 # ---------------------------------------------------------------------------
 _SEED_INDICATORS: list[dict[str, str]] = [
     {"source": "World Bank", "id": "SP.URB.TOTL.IN.ZS", "title": "Urban population (% of total population)", "unit": "%"},
@@ -744,60 +745,115 @@ _SEED_INDICATORS: list[dict[str, str]] = [
     {"source": "World Bank", "id": "SP.DYN.TFRT.IN", "title": "Fertility rate, total (births per woman)", "unit": "births per woman"},
     {"source": "World Bank", "id": "SP.DYN.CBRT.IN", "title": "Birth rate, crude (per 1,000 people)", "unit": "per 1,000"},
     {"source": "World Bank", "id": "SL.TLF.CACT.FE.ZS", "title": "Labor force participation rate, female (% of female population ages 15+)", "unit": "%"},
+    {"source": "World Bank", "id": "SL.TLF.TOTL.IN", "title": "Labor force, total", "unit": "people"},
+    {"source": "World Bank", "id": "SL.UEM.TOTL.ZS", "title": "Unemployment, total (% of total labor force)", "unit": "%"},
     {"source": "World Bank", "id": "NY.GDP.PCAP.KD", "title": "GDP per capita (constant 2015 US$)", "unit": "constant US$"},
+    {"source": "World Bank", "id": "NY.GNP.PCAP.CD", "title": "GNI per capita, Atlas method (current US$)", "unit": "current US$"},
     {"source": "World Bank", "id": "SI.POV.GINI", "title": "Gini index", "unit": "index"},
     {"source": "World Bank", "id": "SE.TER.ENRR", "title": "School enrollment, tertiary (% gross)", "unit": "% gross"},
+    {"source": "World Bank", "id": "SE.SEC.ENRR", "title": "School enrollment, secondary (% gross)", "unit": "% gross"},
     {"source": "World Bank", "id": "SP.DYN.LE00.IN", "title": "Life expectancy at birth, total (years)", "unit": "years"},
+    {"source": "World Bank", "id": "SP.DYN.IMRT.IN", "title": "Mortality rate, infant (per 1,000 live births)", "unit": "per 1,000"},
     {"source": "World Bank", "id": "FP.CPI.TOTL.ZG", "title": "Inflation, consumer prices (annual %)", "unit": "annual %"},
+    {"source": "World Bank", "id": "SP.POP.TOTL", "title": "Population, total", "unit": "people"},
+    {"source": "World Bank", "id": "SP.POP.GROW", "title": "Population growth (annual %)", "unit": "annual %"},
+    {"source": "World Bank", "id": "EN.ATM.CO2E.PC", "title": "CO2 emissions (metric tons per capita)", "unit": "metric tons"},
+    {"source": "World Bank", "id": "EG.USE.ELEC.KH.PC", "title": "Electric power consumption (kWh per capita)", "unit": "kWh"},
+    {"source": "World Bank", "id": "IT.NET.USER.ZS", "title": "Individuals using the Internet (% of population)", "unit": "%"},
+]
+
+_CONCEPT_QUERY_EXPANSIONS: list[tuple[set[str], list[str]]] = [
+    ({"urban", "urbanization", "city", "cities", "metropolitan"}, ["urban population", "urban growth", "SP.URB.TOTL.IN.ZS", "SP.URB.GROW"]),
+    ({"fertility", "birth", "births", "family", "household", "children"}, ["fertility rate", "births per woman", "crude birth rate", "SP.DYN.TFRT.IN", "SP.DYN.CBRT.IN", "SP.POP.GROW"]),
+    ({"labor", "work", "employment", "female", "women", "childcare", "unemployment"}, ["female labor force", "labor force participation", "unemployment", "SL.TLF.CACT.FE.ZS", "SL.UEM.TOTL.ZS"]),
+    ({"income", "wage", "earnings", "gdp", "gni", "economic", "wealth", "poverty"}, ["GDP per capita", "GNI per capita", "household income", "NY.GDP.PCAP.KD", "NY.GNP.PCAP.CD", "SI.POV.GINI"]),
+    ({"housing", "rent", "cost", "inflation", "price", "living"}, ["consumer prices inflation", "CPI", "GDP per capita", "FP.CPI.TOTL.ZG", "NY.GDP.PCAP.KD"]),
+    ({"education", "school", "schooling", "literacy", "tertiary", "university"}, ["school enrollment", "tertiary education", "secondary enrollment", "SE.TER.ENRR", "SE.SEC.ENRR"]),
+    ({"health", "mortality", "life", "expectancy", "medical"}, ["life expectancy", "infant mortality", "SP.DYN.LE00.IN", "SP.DYN.IMRT.IN"]),
+    ({"energy", "electricity", "emissions", "climate", "carbon", "co2"}, ["CO2 emissions", "electric power consumption", "EN.ATM.CO2E.PC", "EG.USE.ELEC.KH.PC"]),
+    ({"internet", "digital", "technology", "broadband"}, ["individuals using internet", "IT.NET.USER.ZS"]),
 ]
 
 
-def _search_world_bank_indicators(query: str, per_page: int = 15) -> list[dict[str, Any]]:
+def _expanded_queries_for_label(label: str, claim: dict[str, Any]) -> list[str]:
+    low = label.lower()
+    queries: list[str] = [label.strip()]
+    for kw_set, expanded in _CONCEPT_QUERY_EXPANSIONS:
+        if any(k in low for k in kw_set):
+            queries.extend(expanded)
+    for term in (claim.get("search_terms") or [])[:4]:
+        if str(term).strip():
+            queries.append(str(term).strip())
+    deduped: list[str] = []
+    seen: set[str] = set()
+    for q in queries:
+        qn = re.sub(r"\s+", " ", q.strip().lower())
+        if qn and qn not in seen:
+            seen.add(qn)
+            deduped.append(q.strip())
+    return deduped[:8]
+
+
+def _load_world_bank_catalog_slice() -> list[dict[str, Any]]:
+    global _WB_CATALOG_CACHE
+    if _WB_CATALOG_CACHE is not None:
+        return _WB_CATALOG_CACHE
+
+    items: list[dict[str, Any]] = list(_SEED_INDICATORS)
+    seen_ids = {x["id"].upper() for x in items}
+    try:
+        # Fetch top WDI indicators (source=2 is World Development Indicators)
+        resp = requests.get(
+            "https://api.worldbank.org/v2/source/2/indicator",
+            params={"format": "json", "per_page": 250},
+            timeout=8.0,
+        )
+        if resp.ok:
+            payload = resp.json()
+            if isinstance(payload, list) and len(payload) > 1 and isinstance(payload[1], list):
+                for ind in payload[1]:
+                    ind_id = str(ind.get("id") or "").strip()
+                    name = str(ind.get("name") or "").strip()
+                    if ind_id and name and ind_id.upper() not in seen_ids:
+                        seen_ids.add(ind_id.upper())
+                        items.append({
+                            "source": "World Bank",
+                            "id": ind_id,
+                            "title": name,
+                            "unit": str(ind.get("unit") or ""),
+                        })
+    except Exception:
+        pass
+
+    _WB_CATALOG_CACHE = items
+    return items
+
+
+def _search_world_bank_indicators(query: str, max_hits: int = 25) -> list[dict[str, Any]]:
     q_clean = re.sub(r"\s+", " ", query.strip().lower())
     if not q_clean:
         return []
     if q_clean in _WB_INDICATOR_CACHE:
         return list(_WB_INDICATOR_CACHE[q_clean])
 
-    # Match against curated high-signal WDI indicators first
-    q_tokens = set(re.findall(r"[a-z0-9]+", q_clean))
-    hits: list[dict[str, Any]] = []
-    for item in _SEED_INDICATORS:
+    catalog = _load_world_bank_catalog_slice()
+    q_tokens = {tok for tok in re.findall(r"[a-z0-9]+", q_clean) if len(tok) > 2}
+
+    scored_hits: list[tuple[int, dict[str, Any]]] = []
+    for item in catalog:
+        cid_low = item["id"].lower()
         title_low = item["title"].lower()
-        if any(tok in title_low for tok in q_tokens if len(tok) > 2):
-            hits.append({
-                "source": item["source"],
-                "id": item["id"],
-                "title": item["title"],
-                "unit": item.get("unit", ""),
-            })
+        if q_clean == cid_low:
+            scored_hits.append((100, item))
+            continue
+        overlap = sum(1 for tok in q_tokens if tok in title_low or tok in cid_low)
+        if overlap > 0:
+            scored_hits.append((overlap, item))
 
-    # Also query World Bank v2 indicator catalog
-    try:
-        resp = requests.get(
-            "https://api.worldbank.org/v2/indicator",
-            params={"format": "json", "per_page": per_page, "source": 2},
-            timeout=6.0,
-        )
-        if resp.ok:
-            payload = resp.json()
-            if isinstance(payload, list) and len(payload) > 1 and isinstance(payload[1], list):
-                for ind in payload[1]:
-                    name = str(ind.get("name") or "").strip()
-                    ind_id = str(ind.get("id") or "").strip()
-                    if ind_id and name and any(tok in name.lower() for tok in q_tokens if len(tok) > 3):
-                        if all(h["id"] != ind_id for h in hits):
-                            hits.append({
-                                "source": "World Bank",
-                                "id": ind_id,
-                                "title": name,
-                                "unit": str(ind.get("unit") or ""),
-                            })
-    except Exception:
-        pass
-
-    _WB_INDICATOR_CACHE[q_clean] = hits[:20]
-    return list(hits[:20])
+    scored_hits.sort(key=lambda pair: pair[0], reverse=True)
+    hits = [dict(pair[1]) for pair in scored_hits[:max_hits]]
+    _WB_INDICATOR_CACHE[q_clean] = hits
+    return list(hits)
 
 
 def _search_fred_series(query: str, limit: int = 8) -> list[dict[str, Any]]:
@@ -835,19 +891,26 @@ def _search_fred_series(query: str, limit: int = 8) -> list[dict[str, Any]]:
 
 
 def discover_catalog_candidates(claim: dict[str, Any]) -> tuple[list[dict[str, Any]], pd.DataFrame]:
-    terms = list(claim.get("search_terms") or [])
+    terms: list[str] = list(claim.get("search_terms") or [])
     for fallback_t in (claim.get("influencing_variable"), claim.get("depending_variable")):
-        if fallback_t and fallback_t not in terms:
-            terms.append(str(fallback_t))
+        if fallback_t:
+            terms.extend(_expanded_queries_for_label(str(fallback_t), claim))
 
     seen_keys: set[tuple[str, str]] = set()
     candidates: list[dict[str, Any]] = []
-    for term in terms[:6]:
+    for term in list(dict.fromkeys(terms))[:10]:
         for row in _search_world_bank_indicators(term) + _search_fred_series(term):
             key = (row["source"].lower(), row["id"].lower())
             if key not in seen_keys:
                 seen_keys.add(key)
                 candidates.append(row)
+
+    # Always include curated WDI seed indicators in candidate pool so common macro/demographic concepts never miss
+    for seed in _SEED_INDICATORS:
+        key = (seed["source"].lower(), seed["id"].lower())
+        if key not in seen_keys:
+            seen_keys.add(key)
+            candidates.append(dict(seed))
 
     df = pd.DataFrame(candidates) if candidates else pd.DataFrame(
         columns=["source", "id", "title", "unit"]
@@ -892,11 +955,12 @@ def search_for_indicators(
 
     for spec in node_specs:
         lbl = str(spec.get("label") or "")
-        for row in _search_world_bank_indicators(lbl) + _search_fred_series(lbl):
-            key = (row["source"].lower(), row["id"].lower())
-            if key not in seen:
-                seen.add(key)
-                combined.append(row)
+        for query in _expanded_queries_for_label(lbl, claim):
+            for row in _search_world_bank_indicators(query) + _search_fred_series(query):
+                key = (row["source"].lower(), row["id"].lower())
+                if key not in seen:
+                    seen.add(key)
+                    combined.append(row)
 
     df = pd.DataFrame(combined) if combined else pd.DataFrame(
         columns=["source", "id", "title", "unit"]
@@ -910,44 +974,42 @@ def _enrich_candidate_metadata(candidate: dict[str, Any], claim: dict[str, Any])
     return enriched
 
 
-def _score_metadata_association(
+def _rank_candidates_for_variable(
     label: str,
     role: str,
-    candidate: dict[str, Any],
+    pool: list[dict[str, Any]],
     claim: dict[str, Any],
-    used_keys: set[tuple[str, str]],
-) -> tuple[float, str]:
-    src = str(candidate.get("source") or "").strip()
-    cid = str(candidate.get("id") or "").strip()
-    if (src.lower(), cid.lower()) in used_keys:
-        return -10.0, "already assigned"
-
-    title_low = str(candidate.get("title") or "").lower()
+    top_k: int = 5,
+) -> list[tuple[float, str, dict[str, Any]]]:
     lbl_low = label.lower()
-    lbl_tokens = [t for t in re.findall(r"[a-z0-9]+", lbl_low) if len(t) > 2]
-    title_tokens = set(re.findall(r"[a-z0-9]+", title_low))
+    expanded_queries = _expanded_queries_for_label(label, claim)
+    expanded_low = " ".join(expanded_queries).lower()
+    lbl_tokens = {t for t in re.findall(r"[a-z0-9]+", lbl_low) if len(t) > 2}
+    exp_tokens = {t for t in re.findall(r"[a-z0-9]+", expanded_low) if len(t) > 2}
 
-    overlap = sum(1 for t in lbl_tokens if t in title_tokens)
-    score = float(overlap) * 2.0
+    scored: list[tuple[float, str, dict[str, Any]]] = []
+    for cand in pool:
+        title = str(cand.get("title") or "")
+        cid = str(cand.get("id") or "")
+        src = str(cand.get("source") or "")
+        title_low = title.lower()
+        title_tokens = set(re.findall(r"[a-z0-9]+", title_low))
 
-    # Domain affinity boosts for demographic / socioeconomic proxies
-    domain_synonym_pairs = [
-        ({"urban", "urbanization", "city", "cities"}, {"urban"}),
-        ({"fertility", "birth", "births", "family"}, {"fertility", "birth"}),
-        ({"labor", "work", "employment", "female", "women", "childcare"}, {"labor", "female"}),
-        ({"income", "gdp", "economic", "housing", "cost", "wage", "earnings"}, {"gdp", "income", "cpi", "gini"}),
-        ({"education", "school", "literacy"}, {"school", "enrollment", "education"}),
-    ]
-    for q_set, t_set in domain_synonym_pairs:
-        if any(w in lbl_low for w in q_set) and any(w in title_low for w in t_set):
-            score += 3.0
+        direct_overlap = len(lbl_tokens & title_tokens)
+        expanded_overlap = len(exp_tokens & title_tokens)
+        score = direct_overlap * 2.5 + expanded_overlap * 1.25
 
-    if src == "World Bank":
-        score += 1.0
+        if cid.upper() in expanded_low.upper():
+            score += 5.0
+        if src == "World Bank":
+            score += 0.5
 
-    if score <= 0.0:
-        return 0.0, "low lexical/domain overlap"
-    return score, f"metadata match ({src}, overlap={overlap})"
+        if score >= 1.5:
+            reason = f"{src} ({cid}): direct={direct_overlap}, concept={expanded_overlap}"
+            scored.append((score, reason, cand))
+
+    scored.sort(key=lambda item: item[0], reverse=True)
+    return scored[:top_k]
 
 
 def _build_column_mapping_record(
@@ -977,7 +1039,7 @@ def _fetch_world_bank_series(indicator_id: str, region: str = "WLD") -> pd.Serie
     try:
         resp = requests.get(
             f"https://api.worldbank.org/v2/country/{reg}/indicator/{indicator_id}",
-            params={"format": "json", "per_page": 100, "date": "1990:2025"},
+            params={"format": "json", "per_page": 100, "date": "1985:2025"},
             timeout=8.0,
         )
         if not resp.ok:
@@ -1023,7 +1085,7 @@ def _fetch_fred_series(series_id: str) -> pd.Series:
                 "series_id": sid,
                 "api_key": api_key,
                 "file_type": "json",
-                "observation_start": "1990-01-01",
+                "observation_start": "1985-01-01",
             },
             timeout=8.0,
         )
@@ -1050,6 +1112,26 @@ def _fetch_fred_series(series_id: str) -> pd.Series:
         return pd.Series(dtype=float)
 
 
+def _fetch_candidate_series(
+    cand: dict[str, Any], preferred_region: str
+) -> tuple[pd.Series, str]:
+    src = str(cand.get("source") or "").strip()
+    cid = str(cand.get("id") or "").strip()
+    if src == "World Bank" and cid:
+        ser = _fetch_world_bank_series(cid, region=preferred_region)
+        if len(ser.dropna()) >= 6:
+            return ser.dropna(), preferred_region
+        if preferred_region != "WLD":
+            ser_wld = _fetch_world_bank_series(cid, region="WLD")
+            if len(ser_wld.dropna()) >= 6:
+                return ser_wld.dropna(), "WLD"
+    elif src == "FRED" and cid:
+        ser = _fetch_fred_series(cid)
+        if len(ser.dropna()) >= 6:
+            return ser.dropna(), "USA"
+    return pd.Series(dtype=float), "Unavailable"
+
+
 def fetch_and_align_data(
     claim: dict[str, Any],
     node_specs: list[dict[str, Any]],
@@ -1058,46 +1140,67 @@ def fetch_and_align_data(
     region = str(claim.get("region") or "WLD").strip().upper() or "WLD"
     series_dict: dict[str, pd.Series] = {}
     prov_rows: list[dict[str, Any]] = []
+    assigned_keys: set[tuple[str, str]] = set()
 
     for spec in node_specs:
-        binding = spec.get("binding") or {}
-        src = str(binding.get("source") or "")
-        cid = str(binding.get("id") or "")
-        matched_cand = spec.get("_matched_candidate") or {}
+        queue: list[tuple[float, str, dict[str, Any]]] = list(spec.get("_candidate_queue") or [])
+        if not queue and spec.get("_matched_candidate"):
+            queue = [(1.0, "primary match", spec["_matched_candidate"])]
 
-        ser = pd.Series(dtype=float)
-        effective_reg = region
-        if src == "World Bank" and cid:
-            ser = _fetch_world_bank_series(cid, region=region)
-            if ser.empty and region != "WLD":
-                ser = _fetch_world_bank_series(cid, region="WLD")
-                effective_reg = "WLD"
-        elif src == "FRED" and cid:
-            ser = _fetch_fred_series(cid)
-            effective_reg = "USA"
+        chosen_ser = pd.Series(dtype=float)
+        chosen_cand: dict[str, Any] | None = None
+        chosen_score = 0.0
+        chosen_reason = "no faithful metadata proxy"
+        effective_reg = "Unavailable"
 
-        has_real = not ser.dropna().empty
+        for sc, reason, cand in queue:
+            key = (str(cand.get("source", "")).lower(), str(cand.get("id", "")).lower())
+            if key in assigned_keys:
+                continue
+            ser, reg_used = _fetch_candidate_series(cand, region)
+            if len(ser) >= 6:
+                chosen_ser = ser
+                chosen_cand = cand
+                chosen_score = sc
+                chosen_reason = reason
+                effective_reg = reg_used
+                assigned_keys.add(key)
+                break
+
+        has_real = chosen_cand is not None and len(chosen_ser) >= 6
         spec["is_real"] = has_real
         spec["effective_region"] = effective_reg if has_real else "Unavailable"
 
-        if has_real:
-            series_dict[spec["id"]] = ser.dropna()
+        if has_real and chosen_cand is not None:
+            b_src = str(chosen_cand["source"]).strip()
+            b_id = str(chosen_cand["id"]).strip()
+            spec["binding"] = {"source": b_src, "id": b_id}
+            spec["_matched_candidate"] = chosen_cand
+            spec["column_mapping"] = _build_column_mapping_record(
+                spec, chosen_cand, chosen_reason, chosen_score
+            )
+            series_dict[spec["id"]] = chosen_ser
             prov_rows.append({
                 "variable_id": spec["id"],
                 "variable_label": spec["label"],
                 "role": spec["role"],
-                "source": src,
-                "series_id": cid,
-                "indicator_title": matched_cand.get("title", ""),
+                "source": b_src,
+                "series_id": b_id,
+                "indicator_title": chosen_cand.get("title", ""),
                 "region": effective_reg,
-                "observations": int(ser.dropna().shape[0]),
-                "start_date": str(ser.dropna().index.min().date()),
-                "end_date": str(ser.dropna().index.max().date()),
+                "observations": int(len(chosen_ser)),
+                "start_date": str(chosen_ser.index.min().date()),
+                "end_date": str(chosen_ser.index.max().date()),
             })
+        else:
+            spec["binding"] = None
+            spec["_matched_candidate"] = None
+            spec["column_mapping"] = _build_column_mapping_record(
+                spec, None, "no available series in cohort", 0.0
+            )
 
     aligned_df = pd.DataFrame(series_dict).sort_index().dropna(how="all")
     if not aligned_df.empty and aligned_df.shape[1] >= 2:
-        # Keep overlapping window where at least 2 variables are observed, interpolating small internal gaps
         aligned_df = aligned_df.interpolate(method="linear", limit_area="inside").dropna(thresh=2)
 
     prov_df = pd.DataFrame(prov_rows) if prov_rows else pd.DataFrame(
@@ -1133,38 +1236,36 @@ def discover_proxies_and_available_dag(
     claim = dict(domain_report.claim)
     node_specs = [dict(s) for s in domain_report.domain_variables]
 
-    log(2, "Step 2/9 — Searching catalog sources (World Bank / FRED) for indicators & proxies...")
+    log(2, "Step 2/9 — Searching catalog sources (World Bank / FRED) with concept expansion...")
     stage1_cands, stage1_df = discover_catalog_candidates(claim)
     accessible_s1, _ = verify_accessible_catalog_candidates(claim, stage1_cands)
 
-    log(3, "Step 3/9 — Matching DAG variables to dataset indicators via metadata...")
+    log(3, "Step 3/9 — Ranking top-K indicator proxies per DAG variable...")
     all_cands, stage2_df = search_for_indicators(node_specs, claim, stage1_cands)
     accessible_all, _ = verify_accessible_catalog_candidates(
-        claim, all_cands, max_checks=24, max_seconds=8.0
+        claim, all_cands, max_checks=60, max_seconds=8.0
     )
 
     pool = [
         _enrich_candidate_metadata(c, claim)
         for c in (accessible_all or accessible_s1 or all_cands)
     ]
-    used_keys: set[tuple[str, str]] = set()
+
     for spec in node_specs:
-        best_sc = -999.0
-        best_c: dict[str, Any] | None = None
-        best_m = "no metadata proxy match"
-        for c in pool:
-            sc, m = _score_metadata_association(spec["label"], spec["role"], c, claim, used_keys)
-            if sc > best_sc:
-                best_sc = sc
-                best_c = c
-                best_m = m
-        if best_c is not None and best_sc >= 2.0:
-            b_src = str(best_c["source"]).strip()
-            b_id = str(best_c["id"]).strip()
-            used_keys.add((b_src.lower(), b_id.lower()))
-            spec["binding"] = {"source": b_src, "id": b_id}
-            spec["_matched_candidate"] = best_c
-            spec["column_mapping"] = _build_column_mapping_record(spec, best_c, best_m, best_sc)
+        ranked_queue = _rank_candidates_for_variable(
+            spec["label"], spec["role"], pool, claim, top_k=5
+        )
+        spec["_candidate_queue"] = ranked_queue
+        if ranked_queue:
+            top_sc, top_reason, top_cand = ranked_queue[0]
+            spec["binding"] = {
+                "source": str(top_cand["source"]).strip(),
+                "id": str(top_cand["id"]).strip(),
+            }
+            spec["_matched_candidate"] = top_cand
+            spec["column_mapping"] = _build_column_mapping_record(
+                spec, top_cand, top_reason, top_sc
+            )
         else:
             spec["binding"] = None
             spec["_matched_candidate"] = None
@@ -1172,7 +1273,7 @@ def discover_proxies_and_available_dag(
                 spec, None, "no faithful metadata proxy", 0.0
             )
 
-    log(4, "Step 4/9 — Fetching real series, aligning time steps & pruning DAG...")
+    log(4, "Step 4/9 — Verifying real time series, aligning dates & pruning DAG...")
     _, ts_df, prov_df, data_note, scope_summary = fetch_and_align_data(
         claim, node_specs, accessible_all or all_cands
     )
@@ -1296,11 +1397,6 @@ def _build_temporal_graph_features(
     seq_len: int,
     edge_mask: set[tuple[str, str]] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """
-    Constructs lagged node features + DAG parent message-passing features
-    for predicting next-step values across nodes.
-    Returns X of shape (N_samples, n_nodes * feature_dim) and Y of shape (N_samples, n_nodes).
-    """
     t_len, n_nodes = norm_matrix.shape
     idx_map = {nid: i for i, nid in enumerate(node_ids)}
     parents: dict[int, list[int]] = {i: [] for i in range(n_nodes)}
@@ -1309,7 +1405,6 @@ def _build_temporal_graph_features(
             if edge_mask is None or (u, v) in edge_mask:
                 parents[idx_map[v]].append(idx_map[u])
 
-    # Propagate lagged parent messages along directed DAG edges
     propagated = norm_matrix.copy()
     for t in range(1, t_len):
         for dst in range(n_nodes):
@@ -1323,10 +1418,9 @@ def _build_temporal_graph_features(
     y_rows: list[np.ndarray] = []
 
     for t in range(usable_lag, t_len - 1):
-        lag_window = propagated[t - usable_lag + 1 : t + 1].T  # (n_nodes, usable_lag)
+        lag_window = propagated[t - usable_lag + 1 : t + 1].T
         node_means = np.mean(lag_window, axis=1, keepdims=True)
         node_last = lag_window[:, -1:]
-        # Parent context summary per node at step t
         parent_ctx = np.zeros((n_nodes, 1), dtype=float)
         for dst in range(n_nodes):
             if parents[dst]:
@@ -1375,7 +1469,6 @@ def train_gnn_and_explain(
     if len(X_test) == 0:
         X_test, Y_test = X_train, Y_train
 
-    # Ridge-regularized temporal GNN readout weights W: (D, n_nodes)
     reg = 1e-2
     eye_mat = np.eye(X_train.shape[1], dtype=float) * reg
     W = np.linalg.solve(X_train.T @ X_train + eye_mat, X_train.T @ Y_train)
@@ -1387,14 +1480,12 @@ def train_gnn_and_explain(
     rmse = float(np.sqrt(np.mean((preds_test - actual_test) ** 2)))
     mae = float(np.mean(np.abs(preds_test - actual_test)))
 
-    # Outcome index for attribution
     outcome_indices = [
         i for i, nid in enumerate(node_ids)
         if next((s.get("role") == "Outcome" for s in node_specs if s["id"] == nid), False)
     ]
     target_cols = outcome_indices if outcome_indices else [n_nodes - 1]
 
-    # SHAP-like / feature-group perturbation attribution on test set
     base_pred_target = preds_test_norm[:, target_cols]
     attributions: dict[str, float] = {}
     id_to_label = {n["id"]: n["label"] for n in node_specs}
@@ -1415,7 +1506,6 @@ def train_gnn_and_explain(
     )
     shap_df.index.name = "Variable"
 
-    # Graph Explainer edge sensitivity via edge ablation in temporal graph propagation
     active_edges = {(u, v) for u, v, _ in edges}
     edge_rows: list[dict[str, Any]] = []
     sens_rows: list[dict[str, Any]] = []
