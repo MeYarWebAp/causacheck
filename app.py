@@ -28,31 +28,18 @@ def _load_pipeline_module():
 
 _pipe = _load_pipeline_module()
 WorkflowResult = _pipe.WorkflowResult
+GNNTrainingReport = _pipe.GNNTrainingReport
 build_pipeline_stepper_dot = _pipe.build_pipeline_stepper_dot
 extract_initial_variables = _pipe.extract_initial_variables
 search_prior_empirical_studies = _pipe.search_prior_empirical_studies
 expand_domain_variables = _pipe.expand_domain_variables
 discover_proxies_and_available_dag = _pipe.discover_proxies_and_available_dag
-run_gnn_xai_and_translation = _pipe.run_gnn_xai_and_translation
+train_bayesian_gnn_only = _pipe.train_bayesian_gnn_only
+run_interpretation_from_training = _pipe.run_interpretation_from_training
 get_last_llm_error = getattr(_pipe, "get_last_llm_error", lambda: None)
 set_runtime_llm_config = getattr(_pipe, "set_runtime_llm_config", lambda **_: None)
 clear_llm_caches = getattr(_pipe, "clear_llm_caches", lambda: None)
 _get_secret_or_env = getattr(_pipe, "_get_secret_or_env", lambda _k: None)
-
-
-@st.cache_resource(show_spinner=False)
-def _cached_gnn_xai_run(
-    question: str,
-    inf_var: str,
-    dep_var: str,
-    region: str,
-    node_ids_tuple: tuple[str, ...],
-    edges_tuple: tuple[tuple[str, str, str], ...],
-    ts_signature: tuple[tuple[str, float, float], ...],
-    epochs: int,
-    avail_report_obj: object,
-) -> WorkflowResult | None:
-    return run_gnn_xai_and_translation(avail_report_obj, confirmed=True, epochs=epochs)  # type: ignore[arg-type]
 
 
 st.set_page_config(
@@ -111,7 +98,7 @@ st.title("causacheck")
 st.caption(
     "Flow: (1) Extract variables -> (2) Check prior data-based academic studies -> "
     "(3) Expand domain DAG -> (4) Match proxies & available-data DAG -> "
-    "(5) Train Bayesian Temporal GNN, run SHAP & Graph Explainer, and translate results."
+    "(5) Train & tune Bayesian GNN epochs -> (6) Confirm training & run XAI + plain summary."
 )
 
 _SESSION_DEFAULTS = {
@@ -120,6 +107,8 @@ _SESSION_DEFAULTS = {
     "show_prior_results": False,
     "domain_report": None,
     "availability_report": None,
+    "training_report": None,
+    "training_run_count": 0,
     "workflow_result": None,
     "active_question": "",
     "last_error": None,
@@ -135,6 +124,8 @@ def _reset_all_workflow_state() -> None:
     st.session_state["show_prior_results"] = False
     st.session_state["domain_report"] = None
     st.session_state["availability_report"] = None
+    st.session_state["training_report"] = None
+    st.session_state["training_run_count"] = 0
     st.session_state["workflow_result"] = None
     st.session_state["active_question"] = ""
     st.session_state["last_error"] = None
@@ -172,6 +163,8 @@ if st.button("1. Extract Influencing & Depending Variables", type="primary", key
         st.session_state["show_prior_results"] = False
         st.session_state["domain_report"] = None
         st.session_state["availability_report"] = None
+        st.session_state["training_report"] = None
+        st.session_state["training_run_count"] = 0
         st.session_state["workflow_result"] = None
         st.session_state["active_question"] = q_clean
         st.rerun()
@@ -182,6 +175,8 @@ if st.button("1. Extract Influencing & Depending Variables", type="primary", key
 current_step = 1
 if isinstance(st.session_state["workflow_result"], WorkflowResult):
     current_step = 9
+elif isinstance(st.session_state["training_report"], GNNTrainingReport):
+    current_step = 7
 elif st.session_state["availability_report"] is not None:
     current_step = 5
 elif st.session_state["domain_report"] is not None:
@@ -194,6 +189,9 @@ elif st.session_state["extraction_report"] is not None:
 stepper = st.empty()
 stepper.graphviz_chart(build_pipeline_stepper_dot(active_step=current_step))
 
+# ---------------------------------------------------------------------------
+# Step 1: Confirm Extracted Variables
+# ---------------------------------------------------------------------------
 ext = st.session_state["extraction_report"]
 lit = st.session_state["literature_report"]
 
@@ -251,6 +249,9 @@ if ext is not None and lit is None and st.session_state["domain_report"] is None
             st.session_state["last_error"] = f"Literature check failed: {type(exc).__name__}: {exc}"
             st.exception(exc)
 
+# ---------------------------------------------------------------------------
+# Step 2: Prior Data-Based Studies Gate
+# ---------------------------------------------------------------------------
 if lit is not None and st.session_state["domain_report"] is None:
     st.divider()
     st.subheader("Step 2 — Prior Data-Based Academic Studies")
@@ -313,12 +314,16 @@ if lit is not None and st.session_state["domain_report"] is None:
                     )
                 st.session_state["domain_report"] = dom_res
                 st.session_state["availability_report"] = None
+                st.session_state["training_report"] = None
                 st.session_state["workflow_result"] = None
                 st.rerun()
             except Exception as exc:
                 st.session_state["last_error"] = f"Domain expansion failed: {type(exc).__name__}: {exc}"
                 st.exception(exc)
 
+# ---------------------------------------------------------------------------
+# Step 3: Domain Knowledge Expansion & Domain DAG
+# ---------------------------------------------------------------------------
 dom = st.session_state["domain_report"]
 if dom is not None and st.session_state["availability_report"] is None:
     st.divider()
@@ -356,6 +361,7 @@ if dom is not None and st.session_state["availability_report"] is None:
         if st.button("Back to Prior Studies", key="btn_back_to_lit"):
             st.session_state["domain_report"] = None
             st.session_state["availability_report"] = None
+            st.session_state["training_report"] = None
             st.session_state["workflow_result"] = None
             st.session_state["last_error"] = None
             st.rerun()
@@ -376,6 +382,7 @@ if dom is not None and st.session_state["availability_report"] is None:
 
                 avail = discover_proxies_and_available_dag(dom, progress_cb=_on_proxy_prog)
                 st.session_state["availability_report"] = avail
+                st.session_state["training_report"] = None
                 st.session_state["workflow_result"] = None
                 status.update(label="Data & proxy check complete", state="complete", expanded=False)
                 st.rerun()
@@ -383,8 +390,11 @@ if dom is not None and st.session_state["availability_report"] is None:
                 st.session_state["last_error"] = f"Proxy check failed: {type(exc).__name__}: {exc}"
                 st.exception(exc)
 
+# ---------------------------------------------------------------------------
+# Steps 4–7: Proxy Check + Repeatable Training & Confirmation Gate
+# ---------------------------------------------------------------------------
 avail = st.session_state["availability_report"]
-if avail is not None and st.session_state["workflow_result"] is None:
+if avail is not None and not isinstance(st.session_state["workflow_result"], WorkflowResult):
     st.divider()
     st.markdown(avail.announcement_text)
 
@@ -396,41 +406,55 @@ if avail is not None and st.session_state["workflow_result"] is None:
     st.graphviz_chart(avail.available_dag_dot)
 
     can_train = len(avail.available_node_specs) >= 2
+    st.divider()
+    st.subheader("Step 6 — Repeatable Bayesian Temporal GNN Training")
+    st.caption(
+        "Adjust **Bayesian GNN Epochs** (up to 1,000) in the sidebar and click **Train / Re-Train Bayesian GNN** "
+        "as many times as needed to inspect error and uncertainty metrics before confirming."
+    )
+
     col_back2, col_train = st.columns([1, 3])
     with col_back2:
         if st.button("Back to Domain DAG", key="btn_back_to_dom"):
             st.session_state["availability_report"] = None
+            st.session_state["training_report"] = None
             st.session_state["workflow_result"] = None
             st.session_state["last_error"] = None
             st.rerun()
+
+    train_label = (
+        "Re-Train Bayesian Temporal GNN"
+        if isinstance(st.session_state["training_report"], GNNTrainingReport)
+        else "Train Bayesian Temporal GNN"
+    )
     with col_train:
         if not can_train:
             st.warning(
                 "Fewer than 2 variables have confirmed available real data, so the Bayesian Temporal GNN "
                 "cannot be trained on an available-data DAG."
             )
-        elif st.button(
-            "Yes, I Agree — Train Bayesian Temporal GNN, Run SHAP & Graph Explainer, and Translate",
-            type="primary",
-            key="btn_run_gnn_xai",
-        ):
+        elif st.button(train_label, type="primary", key="btn_train_gnn_loop"):
             st.session_state["last_error"] = None
             try:
+                next_run = int(st.session_state["training_run_count"]) + 1
                 prog = st.progress(5 / 9.0)
-                status = st.status("Training Bayesian Temporal GNN & running XAI...", expanded=True)
+                status = st.status(
+                    f"Training Bayesian Temporal GNN (Run #{next_run}, {int(gnn_epochs_input)} epochs)...",
+                    expanded=True,
+                )
                 live_c1, live_c2 = st.columns(2)
                 live_rmse_spot = live_c1.empty()
                 live_unc_spot = live_c2.empty()
                 live_state = {"last_render": 0.0}
                 t0 = _time.monotonic()
 
-                def _on_gnn_prog(step_num: int, msg: str) -> None:
+                def _on_train_prog(step_num: int, msg: str) -> None:
                     prog.progress(min(max(step_num / 9.0, 0.0), 1.0))
                     status.write(f"[{_time.monotonic() - t0:.1f}s] {msg}")
                     stepper.graphviz_chart(build_pipeline_stepper_dot(active_step=step_num))
 
                 def _on_epoch_step(ep: int, total_ep: int, hist_df) -> None:
-                    frac = 6.5 / 9.0 + (ep / max(1, total_ep)) * (1.5 / 9.0)
+                    frac = 6.0 / 9.0 + (ep / max(1, total_ep)) * (1.5 / 9.0)
                     prog.progress(min(max(frac, 0.0), 1.0))
                     now = _time.monotonic()
                     if (now - live_state["last_render"]) >= 0.25 or ep == total_ep:
@@ -440,56 +464,92 @@ if avail is not None and st.session_state["workflow_result"] is None:
                             live_rmse_spot.line_chart(idx_df[["Train RMSE", "Test RMSE"]])
                             live_unc_spot.line_chart(idx_df[["Epistemic Std", "Aleatoric Std"]])
 
-                ts_df = avail.timeseries_df
-                ts_sig = tuple(
-                    (
-                        str(col),
-                        float(ts_df[col].dropna().iloc[-1]) if not ts_df.empty and col in ts_df and not ts_df[col].dropna().empty else 0.0,
-                        float(len(ts_df[col].dropna())) if not ts_df.empty and col in ts_df else 0.0,
-                    )
-                    for col in sorted(ts_df.columns)
-                ) if hasattr(ts_df, "columns") else ()
-
-                res = _cached_gnn_xai_run(
-                    question=avail.question,
-                    inf_var=str(avail.claim.get("influencing_variable") or ""),
-                    dep_var=str(avail.claim.get("depending_variable") or ""),
-                    region=str(avail.claim.get("region") or "WLD"),
-                    node_ids_tuple=tuple(s["id"] for s in avail.available_node_specs),
-                    edges_tuple=tuple(avail.available_dag_edges),
-                    ts_signature=ts_sig,
+                tr_report = train_bayesian_gnn_only(
+                    avail_report=avail,
                     epochs=int(gnn_epochs_input),
-                    avail_report_obj=avail,
+                    mc_samples=40,
+                    seed=42 + next_run,
+                    run_count=next_run,
+                    progress_cb=_on_train_prog,
+                    epoch_cb=_on_epoch_step,
                 )
-                if res is None:
-                    res = run_gnn_xai_and_translation(
-                        avail,
-                        confirmed=True,
-                        epochs=int(gnn_epochs_input),
-                        progress_cb=_on_gnn_prog,
-                        epoch_cb=_on_epoch_step,
-                    )
-
-                st.session_state["workflow_result"] = res
-                prog.progress(1.0)
+                st.session_state["training_report"] = tr_report
+                st.session_state["training_run_count"] = next_run
+                prog.progress(0.8)
                 status.update(
-                    label="Completed Bayesian Temporal GNN, SHAP & Graph Explainer, and simple-language translation",
+                    label=f"Training Run #{next_run} complete ({tr_report.epochs} epochs) — review errors & confirm to interpret",
                     state="complete",
                     expanded=False,
                 )
                 st.rerun()
             except Exception as exc:
-                st.session_state["last_error"] = f"GNN / XAI run failed: {type(exc).__name__}: {exc}"
+                st.session_state["last_error"] = f"Training failed: {type(exc).__name__}: {exc}"
                 st.exception(exc)
 
+    tr = st.session_state["training_report"]
+    if isinstance(tr, GNNTrainingReport):
+        st.divider()
+        st.subheader(f"Step 7 — Training Run #{tr.run_count} Error & Uncertainty Check ({tr.epochs} Epochs)")
+        m_cols = st.columns(5)
+        m_cols[0].metric("Test RMSE", str(tr.metrics.get("test_rmse", "—")))
+        m_cols[1].metric("Test MAE", str(tr.metrics.get("test_mae", "—")))
+        mape_val = tr.metrics.get("test_mape_pct")
+        m_cols[2].metric("Test MAPE (%)", f"{mape_val}%" if mape_val is not None else "—")
+        m_cols[3].metric("Epistemic Std", str(tr.metrics.get("epistemic_std", "—")))
+        m_cols[4].metric("Aleatoric Std", str(tr.metrics.get("aleatoric_std", "—")))
+
+        if not tr.epoch_history_df.empty:
+            ep_c1, ep_c2 = st.columns(2)
+            with ep_c1:
+                st.markdown("**RMSE Across Epochs**")
+                st.line_chart(tr.epoch_history_df.set_index("Epoch")[["Train RMSE", "Test RMSE"]])
+            with ep_c2:
+                st.markdown("**Epistemic vs. Aleatoric Std Across Epochs**")
+                st.line_chart(
+                    tr.epoch_history_df.set_index("Epoch")[["Epistemic Std", "Aleatoric Std"]]
+                )
+
+        if st.button(
+            f"Confirm Training Run #{tr.run_count} & Run Interpretation (SHAP, Graph Explainer & Summary)",
+            type="primary",
+            key="btn_confirm_training_interpret",
+        ):
+            st.session_state["last_error"] = None
+            try:
+                prog = st.progress(0.82)
+                status = st.status("Running XAI attribution & plain-language interpretation...", expanded=True)
+
+                def _on_interp_prog(step_num: int, msg: str) -> None:
+                    prog.progress(min(max(step_num / 9.0, 0.0), 1.0))
+                    status.write(msg)
+                    stepper.graphviz_chart(build_pipeline_stepper_dot(active_step=step_num))
+
+                final_res = run_interpretation_from_training(
+                    training_report=tr,
+                    confirmed=True,
+                    progress_cb=_on_interp_prog,
+                )
+                st.session_state["workflow_result"] = final_res
+                prog.progress(1.0)
+                status.update(label="Interpretation complete", state="complete", expanded=False)
+                st.rerun()
+            except Exception as exc:
+                st.session_state["last_error"] = f"Interpretation failed: {type(exc).__name__}: {exc}"
+                st.exception(exc)
+
+# ---------------------------------------------------------------------------
+# Steps 8–9: Confirmed Interpretation (Paragraph Summary + Clickable Detail Tabs)
+# ---------------------------------------------------------------------------
 res = st.session_state["workflow_result"]
 if isinstance(res, WorkflowResult):
     stepper.graphviz_chart(build_pipeline_stepper_dot(active_step=9))
     st.divider()
 
-    if st.button("Back to Data Check", key="btn_back_to_data_check"):
-        st.session_state["workflow_result"] = None
-        st.rerun()
+    col_back_tr, col_reset_tr = st.columns([1, 1])
+    with col_back_tr:
+        if st.button("Re-Open Training Loop (Change Epochs / Re-Train)", key="btn_back_to_training_loop"):
+            st.session_state["workflow_result"] = None
+            st.rerun()
 
     st.subheader("Overall Summary")
     st.caption(
