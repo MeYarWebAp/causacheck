@@ -44,39 +44,62 @@ st.caption(
     "(4) Train Temporal GNN, run SHAP & Graph Explainer (XAI), and translate to simple language."
 )
 
-for key, default in {
+_SESSION_DEFAULTS = {
     "extraction_report": None,
     "domain_report": None,
     "availability_report": None,
     "workflow_result": None,
     "active_question": "",
-}.items():
+}
+for key, default in _SESSION_DEFAULTS.items():
     if key not in st.session_state:
         st.session_state[key] = default
 
-question = st.text_input(
-    "Enter your causal question",
-    placeholder="e.g., Does urbanization lead to lower fertility?",
-)
 
-if st.button("1. Extract Influencing & Depending Variables", type="primary"):
-    if not question.strip():
+def _reset_all_workflow_state() -> None:
+    st.session_state["extraction_report"] = None
+    st.session_state["domain_report"] = None
+    st.session_state["availability_report"] = None
+    st.session_state["workflow_result"] = None
+    st.session_state["active_question"] = ""
+
+
+top_q_col, top_reset_col = st.columns([5, 1])
+with top_q_col:
+    question = st.text_input(
+        "Enter your causal question",
+        value=st.session_state["active_question"],
+        placeholder="e.g., Does urbanization lead to lower fertility?",
+        key="question_text_input",
+    )
+with top_reset_col:
+    st.write("")
+    st.write("")
+    if st.button("Reset", key="btn_reset_all"):
+        _reset_all_workflow_state()
+        st.rerun()
+
+if st.button("1. Extract Influencing & Depending Variables", type="primary", key="btn_step1_extract"):
+    q_clean = question.strip()
+    if not q_clean:
         st.warning("Please enter a question first.")
         st.stop()
-    st.session_state.extraction_report = extract_initial_variables(question.strip())
-    st.session_state.domain_report = None
-    st.session_state.availability_report = None
-    st.session_state.workflow_result = None
-    st.session_state.active_question = question.strip()
+    with st.spinner("Extracting influencing and depending variables..."):
+        st.session_state["extraction_report"] = extract_initial_variables(q_clean)
+        st.session_state["domain_report"] = None
+        st.session_state["availability_report"] = None
+        st.session_state["workflow_result"] = None
+        st.session_state["active_question"] = q_clean
+    st.rerun()
 
 current_step = 1
-if st.session_state.workflow_result is not None:
+if isinstance(st.session_state["workflow_result"], WorkflowResult):
     current_step = 9
-elif st.session_state.availability_report is not None:
+elif st.session_state["availability_report"] is not None:
     current_step = 4
-elif st.session_state.domain_report is not None:
+elif st.session_state["domain_report"] is not None:
     current_step = 2
-elif st.session_state.extraction_report is not None:
+elif st.session_state["extraction_report"] is not None:
     current_step = 1
 
 stepper = st.empty()
@@ -85,8 +108,8 @@ stepper.graphviz_chart(build_pipeline_stepper_dot(active_step=current_step))
 # ---------------------------------------------------------------------------
 # Step 1: Confirm Extracted Variables
 # ---------------------------------------------------------------------------
-ext = st.session_state.extraction_report
-if ext is not None and st.session_state.domain_report is None:
+ext = st.session_state["extraction_report"]
+if ext is not None and st.session_state["domain_report"] is None:
     st.divider()
     st.subheader("Step 1 — Confirm Your Extracted Variables")
     st.caption(
@@ -110,22 +133,26 @@ if ext is not None and st.session_state.domain_report is None:
         value=ext.depending_variable,
         key="step1_dep_input",
     )
-    if st.button("Yes, Confirmed — Find Domain Variables & Draw Domain DAG", type="primary"):
+    if st.button(
+        "Yes, Confirmed — Find Domain Variables & Draw Domain DAG",
+        type="primary",
+        key="btn_step1_confirm",
+    ):
         with st.spinner("Expanding domain variables and building domain DAG..."):
-            st.session_state.domain_report = expand_domain_variables(
+            st.session_state["domain_report"] = expand_domain_variables(
                 ext,
                 confirmed_influencing=inf_input,
                 confirmed_depending=dep_input,
             )
-            st.session_state.availability_report = None
-            st.session_state.workflow_result = None
+            st.session_state["availability_report"] = None
+            st.session_state["workflow_result"] = None
         st.rerun()
 
 # ---------------------------------------------------------------------------
 # Step 2: Domain Knowledge Expansion & Domain DAG
 # ---------------------------------------------------------------------------
-dom = st.session_state.domain_report
-if dom is not None and st.session_state.availability_report is None:
+dom = st.session_state["domain_report"]
+if dom is not None and st.session_state["availability_report"] is None:
     st.divider()
     st.subheader("Step 2 — Domain Knowledge Expansion & Domain DAG")
     st.caption(
@@ -158,13 +185,17 @@ if dom is not None and st.session_state.availability_report is None:
 
     col_back, col_next = st.columns([1, 3])
     with col_back:
-        if st.button("Back to Step 1"):
-            st.session_state.domain_report = None
-            st.session_state.availability_report = None
-            st.session_state.workflow_result = None
+        if st.button("Back to Step 1", key="btn_back_to_step1"):
+            st.session_state["domain_report"] = None
+            st.session_state["availability_report"] = None
+            st.session_state["workflow_result"] = None
             st.rerun()
     with col_next:
-        if st.button("Check Metadata Proxies & Available Data for This DAG", type="primary"):
+        if st.button(
+            "Check Metadata Proxies & Available Data for This DAG",
+            type="primary",
+            key="btn_step2_check_proxies",
+        ):
             prog = st.progress(0.25)
             status = st.status("Searching data sources & matching metadata proxies...", expanded=True)
 
@@ -173,15 +204,16 @@ if dom is not None and st.session_state.availability_report is None:
                 status.write(msg)
 
             avail = discover_proxies_and_available_dag(dom, progress_cb=_on_proxy_prog)
-            st.session_state.availability_report = avail
+            st.session_state["availability_report"] = avail
+            st.session_state["workflow_result"] = None
             status.update(label="Data & proxy check complete", state="complete", expanded=False)
             st.rerun()
 
 # ---------------------------------------------------------------------------
 # Step 3/4: Proxy Availability & Available-Data DAG Confirmation
 # ---------------------------------------------------------------------------
-avail = st.session_state.availability_report
-if avail is not None and st.session_state.workflow_result is None:
+avail = st.session_state["availability_report"]
+if avail is not None and st.session_state["workflow_result"] is None:
     st.divider()
     st.markdown(avail.announcement_text)
 
@@ -193,41 +225,54 @@ if avail is not None and st.session_state.workflow_result is None:
     st.graphviz_chart(avail.available_dag_dot)
 
     can_train = len(avail.available_node_specs) >= 2
-    if not can_train:
-        st.warning(
-            "Fewer than 2 variables have confirmed available real data, so the Temporal GNN "
-            "cannot be trained on an available-data DAG."
-        )
-    elif st.button(
-        "Yes, I Agree — Train Temporal GNN, Run SHAP & Graph Explainer, and Translate",
-        type="primary",
-    ):
-        prog = st.progress(4 / 9.0)
-        status = st.status("Training Temporal GNN & running XAI...", expanded=True)
-        t0 = _time.monotonic()
+    col_back2, col_train = st.columns([1, 3])
+    with col_back2:
+        if st.button("Back to Step 2", key="btn_back_to_step2"):
+            st.session_state["availability_report"] = None
+            st.session_state["workflow_result"] = None
+            st.rerun()
+    with col_train:
+        if not can_train:
+            st.warning(
+                "Fewer than 2 variables have confirmed available real data, so the Temporal GNN "
+                "cannot be trained on an available-data DAG."
+            )
+        elif st.button(
+            "Yes, I Agree — Train Temporal GNN, Run SHAP & Graph Explainer, and Translate",
+            type="primary",
+            key="btn_run_step5_9",
+        ):
+            prog = st.progress(4 / 9.0)
+            status = st.status("Training Temporal GNN & running XAI...", expanded=True)
+            t0 = _time.monotonic()
 
-        def _on_gnn_prog(step_num: int, msg: str) -> None:
-            prog.progress(min(max(step_num / 9.0, 0.0), 1.0))
-            status.write(f"[{_time.monotonic() - t0:.1f}s] {msg}")
-            stepper.graphviz_chart(build_pipeline_stepper_dot(active_step=step_num))
+            def _on_gnn_prog(step_num: int, msg: str) -> None:
+                prog.progress(min(max(step_num / 9.0, 0.0), 1.0))
+                status.write(f"[{_time.monotonic() - t0:.1f}s] {msg}")
+                stepper.graphviz_chart(build_pipeline_stepper_dot(active_step=step_num))
 
-        res = run_gnn_xai_and_translation(avail, confirmed=True, progress_cb=_on_gnn_prog)
-        st.session_state.workflow_result = res
-        prog.progress(1.0)
-        status.update(
-            label="Completed Temporal GNN, SHAP & Graph Explainer, and simple-language translation",
-            state="complete",
-            expanded=False,
-        )
-        st.rerun()
+            res = run_gnn_xai_and_translation(avail, confirmed=True, progress_cb=_on_gnn_prog)
+            st.session_state["workflow_result"] = res
+            prog.progress(1.0)
+            status.update(
+                label="Completed Temporal GNN, SHAP & Graph Explainer, and simple-language translation",
+                state="complete",
+                expanded=False,
+            )
+            st.rerun()
 
 # ---------------------------------------------------------------------------
 # Step 5-9: Final Results
 # ---------------------------------------------------------------------------
-res = st.session_state.workflow_result
+res = st.session_state["workflow_result"]
 if isinstance(res, WorkflowResult):
     stepper.graphviz_chart(build_pipeline_stepper_dot(active_step=9))
     st.divider()
+
+    if st.button("Back to Data Check (Step 4)", key="btn_back_to_step4"):
+        st.session_state["workflow_result"] = None
+        st.rerun()
+
     st.subheader("Simple-Language Explanation of SHAP & Graph Explainer (XAI)")
     st.markdown(res.summary)
 
