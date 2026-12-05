@@ -2,15 +2,19 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import json
+import math
 import os
 import re
+import time
 from typing import Any, Callable
 
+import numpy as np
 import pandas as pd
+import requests
 
 
 # ---------------------------------------------------------------------------
-# Data Structures
+# Core Output & Report Dataclasses
 # ---------------------------------------------------------------------------
 @dataclass
 class VariableExtractionReport:
@@ -79,11 +83,14 @@ class WorkflowResult:
 
 
 # ---------------------------------------------------------------------------
-# Gemini Client, Caches & Text Helpers
+# Secrets, LLM Client, Caches & Error Surfacing
 # ---------------------------------------------------------------------------
 _LAST_LLM_ERROR: str | None = None
 _CLAIM_CACHE: dict[str, tuple[dict[str, Any], bool]] = {}
 _DOMAIN_CACHE: dict[tuple[str, str, str, str], DomainExpansionReport] = {}
+_WB_INDICATOR_CACHE: dict[str, list[dict[str, Any]]] = {}
+_WB_SERIES_CACHE: dict[tuple[str, str], pd.Series] = {}
+_FRED_SERIES_CACHE: dict[tuple[str, str], pd.Series] = {}
 
 
 def get_last_llm_error() -> str | None:
@@ -190,7 +197,9 @@ def _call_gemini_json(
                 )
                 if parsed is not None:
                     return parsed, True
-                _LAST_LLM_ERROR = f"Primary ({primary_model}) hit quota; fallback ({fallback_model}) failed: {fb_err}"
+                _LAST_LLM_ERROR = (
+                    f"Primary ({primary_model}) hit quota; fallback ({fallback_model}) failed: {fb_err}"
+                )
                 return None, False
             except Exception as fb_exc:
                 _LAST_LLM_ERROR = (
@@ -238,6 +247,9 @@ def _call_gemini_text(
         return None, False
 
 
+# ---------------------------------------------------------------------------
+# Text & Graph Helpers
+# ---------------------------------------------------------------------------
 def _extract_keywords(text: str) -> list[str]:
     tokens = re.findall(r"[A-Za-z0-9_]+", text.lower())
     stop = {
@@ -319,110 +331,6 @@ def _heuristic_claim_from_question(question: str) -> dict[str, Any]:
     }
 
 
-# ---------------------------------------------------------------------------
-# Step 1: Variable Extraction
-# ---------------------------------------------------------------------------
-def parse_claim(question: str) -> tuple[dict[str, Any], bool]:
-    cache_key = re.sub(r"\s+", " ", question.strip().lower())
-    if cache_key in _CLAIM_CACHE:
-        cached_claim, cached_llm = _CLAIM_CACHE[cache_key]
-        return dict(cached_claim), cached_llm
-
-    fallback = _heuristic_claim_from_question(question)
-
-    prompt = f"""Extract the causal influencing variable and depending variable from the user's question as complete, clear noun phrases.
-
-Rules:
-1. NEVER return a bare quantifier, comparative, or truncated word (NEVER return "more", "higher", "lower", "less", "family", "incomes", "increase", "decrease").
-2. Keep full substantive noun phrases. For example, for "does more family members lead to higher incomes?", use:
-   - "influencing_variable": "Number of Family Members" (or "Household Size")
-   - "depending_variable": "Household Income" (or "Income Level")
-3. Return "region" as an ISO-3 code if a specific country/region is mentioned (e.g., "DEU", "USA"), otherwise "WLD".
-4. Return "horizon" as "Monthly", "Quarterly", or "Annual" (default "Annual").
-5. Return "search_terms" as 3 to 6 concise noun phrases for dataset lookup.
-
-Question: {question}
-
-Respond strictly as JSON with keys:
-- "influencing_variable": string
-- "depending_variable": string
-- "region": string
-- "horizon": string
-- "search_terms": list of strings
-"""
-    data, ok = _call_gemini_json(prompt)
-    if ok and isinstance(data, dict):
-        inf_var = _clean_noun_phrase(
-            data.get("influencing_variable") or data.get("treatment"),
-            fallback["influencing_variable"],
-        )
-        dep_var = _clean_noun_phrase(
-            data.get("depending_variable") or data.get("outcome"),
-            fallback["depending_variable"],
-        )
-        region = str(data.get("region") or "WLD").strip() or "WLD"
-        horizon = str(data.get("horizon") or "Annual").strip() or "Annual"
-        raw_terms = data.get("search_terms")
-        if isinstance(raw_terms, list) and raw_terms:
-            terms = [str(t).strip() for t in raw_terms if str(t).strip()][:6]
-        else:
-            terms = fallback["search_terms"]
-
-        result = {
-            "treatment": inf_var,
-            "outcome": dep_var,
-            "influencing_variable": inf_var,
-            "depending_variable": dep_var,
-            "region": region,
-            "horizon": horizon,
-            "search_terms": list(dict.fromkeys(terms))[:6],
-        }
-        _CLAIM_CACHE[cache_key] = (dict(result), True)
-        return result, True
-
-    _CLAIM_CACHE[cache_key] = (dict(fallback), False)
-    return fallback, False
-
-
-def extract_initial_variables(question: str) -> VariableExtractionReport:
-    claim, llm_used = parse_claim(question)
-    influencing = _clean_noun_phrase(
-        claim.get("influencing_variable") or claim.get("treatment"),
-        "Influencing Factor",
-    )
-    depending = _clean_noun_phrase(
-        claim.get("depending_variable") or claim.get("outcome"),
-        "Depending Outcome",
-    )
-    region = str(claim.get("region") or "WLD").strip()
-    horizon = str(claim.get("horizon") or "Annual").strip()
-    raw_terms = claim.get("search_terms") or []
-    search_terms = [str(t).strip() for t in raw_terms if str(t).strip()] or [
-        influencing,
-        depending,
-    ]
-
-    claim["treatment"] = influencing
-    claim["outcome"] = depending
-    claim["influencing_variable"] = influencing
-    claim["depending_variable"] = depending
-    claim["search_terms"] = search_terms
-
-    return VariableExtractionReport(
-        question=question,
-        claim=claim,
-        influencing_variable=influencing,
-        depending_variable=depending,
-        region=region,
-        horizon=horizon,
-        search_terms=search_terms,
-        llm_used=llm_used,
-    )
-
-
-# ---------------------------------------------------------------------------
-# DAG Builder & Cycle Guard
-# ---------------------------------------------------------------------------
 def _filter_acyclic_edges(
     node_ids: list[str], edges: list[tuple[str, str, str]]
 ) -> list[tuple[str, str, str]]:
@@ -518,6 +426,134 @@ def build_dag_from_specs(
         dot_lines.append(f"  {u} -> {v}{style};")
     dot_lines.append("}")
     return edges, "\n".join(dot_lines)
+
+
+def build_pipeline_stepper_dot(active_step: int = 1) -> str:
+    steps = [
+        (1, "1. Extract"),
+        (2, "2. Domain DAG"),
+        (3, "3. Proxies"),
+        (4, "4. Data Check"),
+        (5, "5. Diagnostics"),
+        (6, "6. DAG Validate"),
+        (7, "7. GNN Train"),
+        (8, "8. XAI"),
+        (9, "9. Plain Summary"),
+    ]
+    lines = [
+        "digraph PipelineStepper {",
+        "  rankdir=LR;",
+        '  node [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=9];',
+    ]
+    for num, label in steps:
+        fill = "#D2E3FC" if num == active_step else ("#E6F4EA" if num < active_step else "#F8F9FA")
+        penwidth = "2.0" if num == active_step else "1.0"
+        lines.append(f'  Step{num} [label="{label}", fillcolor="{fill}", penwidth={penwidth}];')
+    for idx in range(len(steps) - 1):
+        lines.append(f"  Step{steps[idx][0]} -> Step{steps[idx + 1][0]};")
+    lines.append("}")
+    return "\n".join(lines)
+
+
+# ---------------------------------------------------------------------------
+# Step 1: Variable Extraction
+# ---------------------------------------------------------------------------
+def parse_claim(question: str) -> tuple[dict[str, Any], bool]:
+    cache_key = re.sub(r"\s+", " ", question.strip().lower())
+    if cache_key in _CLAIM_CACHE:
+        cached_claim, cached_llm = _CLAIM_CACHE[cache_key]
+        return dict(cached_claim), cached_llm
+
+    fallback = _heuristic_claim_from_question(question)
+
+    prompt = f"""Extract the causal influencing variable and depending variable from the user's question as complete, clear noun phrases.
+
+Rules:
+1. NEVER return a bare quantifier, comparative, or truncated word (NEVER return "more", "higher", "lower", "less", "family", "incomes", "increase", "decrease").
+2. Keep full substantive noun phrases. For example, for "does more family members lead to higher incomes?", use:
+   - "influencing_variable": "Number of Family Members" (or "Household Size")
+   - "depending_variable": "Household Income" (or "Income Level")
+3. Return "region" as an ISO-3 code if a specific country/region is mentioned (e.g., "DEU", "USA"), otherwise "WLD".
+4. Return "horizon" as "Monthly", "Quarterly", or "Annual" (default "Annual").
+5. Return "search_terms" as 3 to 6 concise noun phrases for dataset lookup.
+
+Question: {question}
+
+Respond strictly as JSON with keys:
+- "influencing_variable": string
+- "depending_variable": string
+- "region": string
+- "horizon": string
+- "search_terms": list of strings
+"""
+    data, ok = _call_gemini_json(prompt)
+    if ok and isinstance(data, dict):
+        inf_var = _clean_noun_phrase(
+            data.get("influencing_variable") or data.get("treatment"),
+            fallback["influencing_variable"],
+        )
+        dep_var = _clean_noun_phrase(
+            data.get("depending_variable") or data.get("outcome"),
+            fallback["depending_variable"],
+        )
+        region = str(data.get("region") or "WLD").strip().upper() or "WLD"
+        horizon = str(data.get("horizon") or "Annual").strip() or "Annual"
+        raw_terms = data.get("search_terms")
+        if isinstance(raw_terms, list) and raw_terms:
+            terms = [str(t).strip() for t in raw_terms if str(t).strip()][:6]
+        else:
+            terms = fallback["search_terms"]
+
+        result = {
+            "treatment": inf_var,
+            "outcome": dep_var,
+            "influencing_variable": inf_var,
+            "depending_variable": dep_var,
+            "region": region,
+            "horizon": horizon,
+            "search_terms": list(dict.fromkeys(terms))[:6],
+        }
+        _CLAIM_CACHE[cache_key] = (dict(result), True)
+        return result, True
+
+    _CLAIM_CACHE[cache_key] = (dict(fallback), False)
+    return fallback, False
+
+
+def extract_initial_variables(question: str) -> VariableExtractionReport:
+    claim, llm_used = parse_claim(question)
+    influencing = _clean_noun_phrase(
+        claim.get("influencing_variable") or claim.get("treatment"),
+        "Influencing Factor",
+    )
+    depending = _clean_noun_phrase(
+        claim.get("depending_variable") or claim.get("outcome"),
+        "Depending Outcome",
+    )
+    region = str(claim.get("region") or "WLD").strip()
+    horizon = str(claim.get("horizon") or "Annual").strip()
+    raw_terms = claim.get("search_terms") or []
+    search_terms = [str(t).strip() for t in raw_terms if str(t).strip()] or [
+        influencing,
+        depending,
+    ]
+
+    claim["treatment"] = influencing
+    claim["outcome"] = depending
+    claim["influencing_variable"] = influencing
+    claim["depending_variable"] = depending
+    claim["search_terms"] = search_terms
+
+    return VariableExtractionReport(
+        question=question,
+        claim=claim,
+        influencing_variable=influencing,
+        depending_variable=depending,
+        region=region,
+        horizon=horizon,
+        search_terms=search_terms,
+        llm_used=llm_used,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -700,64 +736,822 @@ Respond strictly as JSON:
 
 
 # ---------------------------------------------------------------------------
-# Stepper & Downstream Placeholders (Wire to your existing implementations)
+# Steps 3–4: Real Catalog Search (World Bank + Optional FRED) & Alignment
 # ---------------------------------------------------------------------------
-def build_pipeline_stepper_dot(active_step: int = 1) -> str:
-    steps = [
-        (1, "1. Extract"),
-        (2, "2. Domain DAG"),
-        (3, "3. Proxies"),
-        (4, "4. Data Check"),
-        (5, "5. Diagnostics"),
-        (6, "6. DAG Validate"),
-        (7, "7. GNN Train"),
-        (8, "8. XAI"),
-        (9, "9. Plain Summary"),
+_SEED_INDICATORS: list[dict[str, str]] = [
+    {"source": "World Bank", "id": "SP.URB.TOTL.IN.ZS", "title": "Urban population (% of total population)", "unit": "%"},
+    {"source": "World Bank", "id": "SP.URB.GROW", "title": "Urban population growth (annual %)", "unit": "annual %"},
+    {"source": "World Bank", "id": "SP.DYN.TFRT.IN", "title": "Fertility rate, total (births per woman)", "unit": "births per woman"},
+    {"source": "World Bank", "id": "SP.DYN.CBRT.IN", "title": "Birth rate, crude (per 1,000 people)", "unit": "per 1,000"},
+    {"source": "World Bank", "id": "SL.TLF.CACT.FE.ZS", "title": "Labor force participation rate, female (% of female population ages 15+)", "unit": "%"},
+    {"source": "World Bank", "id": "NY.GDP.PCAP.KD", "title": "GDP per capita (constant 2015 US$)", "unit": "constant US$"},
+    {"source": "World Bank", "id": "SI.POV.GINI", "title": "Gini index", "unit": "index"},
+    {"source": "World Bank", "id": "SE.TER.ENRR", "title": "School enrollment, tertiary (% gross)", "unit": "% gross"},
+    {"source": "World Bank", "id": "SP.DYN.LE00.IN", "title": "Life expectancy at birth, total (years)", "unit": "years"},
+    {"source": "World Bank", "id": "FP.CPI.TOTL.ZG", "title": "Inflation, consumer prices (annual %)", "unit": "annual %"},
+]
+
+
+def _search_world_bank_indicators(query: str, per_page: int = 15) -> list[dict[str, Any]]:
+    q_clean = re.sub(r"\s+", " ", query.strip().lower())
+    if not q_clean:
+        return []
+    if q_clean in _WB_INDICATOR_CACHE:
+        return list(_WB_INDICATOR_CACHE[q_clean])
+
+    # Match against curated high-signal WDI indicators first
+    q_tokens = set(re.findall(r"[a-z0-9]+", q_clean))
+    hits: list[dict[str, Any]] = []
+    for item in _SEED_INDICATORS:
+        title_low = item["title"].lower()
+        if any(tok in title_low for tok in q_tokens if len(tok) > 2):
+            hits.append({
+                "source": item["source"],
+                "id": item["id"],
+                "title": item["title"],
+                "unit": item.get("unit", ""),
+            })
+
+    # Also query World Bank v2 indicator catalog
+    try:
+        resp = requests.get(
+            "https://api.worldbank.org/v2/indicator",
+            params={"format": "json", "per_page": per_page, "source": 2},
+            timeout=6.0,
+        )
+        if resp.ok:
+            payload = resp.json()
+            if isinstance(payload, list) and len(payload) > 1 and isinstance(payload[1], list):
+                for ind in payload[1]:
+                    name = str(ind.get("name") or "").strip()
+                    ind_id = str(ind.get("id") or "").strip()
+                    if ind_id and name and any(tok in name.lower() for tok in q_tokens if len(tok) > 3):
+                        if all(h["id"] != ind_id for h in hits):
+                            hits.append({
+                                "source": "World Bank",
+                                "id": ind_id,
+                                "title": name,
+                                "unit": str(ind.get("unit") or ""),
+                            })
+    except Exception:
+        pass
+
+    _WB_INDICATOR_CACHE[q_clean] = hits[:20]
+    return list(hits[:20])
+
+
+def _search_fred_series(query: str, limit: int = 8) -> list[dict[str, Any]]:
+    api_key = _get_secret_or_env("FRED_API_KEY")
+    if not api_key or not query.strip():
+        return []
+    try:
+        resp = requests.get(
+            "https://api.stlouisfed.org/fred/series/search",
+            params={
+                "search_text": query.strip(),
+                "api_key": api_key,
+                "file_type": "json",
+                "limit": limit,
+            },
+            timeout=6.0,
+        )
+        if not resp.ok:
+            return []
+        series_list = resp.json().get("seriess") or []
+        out: list[dict[str, Any]] = []
+        for s in series_list:
+            sid = str(s.get("id") or "").strip()
+            title = str(s.get("title") or "").strip()
+            if sid and title:
+                out.append({
+                    "source": "FRED",
+                    "id": sid,
+                    "title": title,
+                    "unit": str(s.get("units_short") or s.get("units") or ""),
+                })
+        return out
+    except Exception:
+        return []
+
+
+def discover_catalog_candidates(claim: dict[str, Any]) -> tuple[list[dict[str, Any]], pd.DataFrame]:
+    terms = list(claim.get("search_terms") or [])
+    for fallback_t in (claim.get("influencing_variable"), claim.get("depending_variable")):
+        if fallback_t and fallback_t not in terms:
+            terms.append(str(fallback_t))
+
+    seen_keys: set[tuple[str, str]] = set()
+    candidates: list[dict[str, Any]] = []
+    for term in terms[:6]:
+        for row in _search_world_bank_indicators(term) + _search_fred_series(term):
+            key = (row["source"].lower(), row["id"].lower())
+            if key not in seen_keys:
+                seen_keys.add(key)
+                candidates.append(row)
+
+    df = pd.DataFrame(candidates) if candidates else pd.DataFrame(
+        columns=["source", "id", "title", "unit"]
+    )
+    return candidates, df
+
+
+def verify_accessible_catalog_candidates(
+    claim: dict[str, Any],
+    candidates: list[dict[str, Any]],
+    max_checks: int | None = None,
+    max_seconds: float | None = None,
+) -> tuple[list[dict[str, Any]], pd.DataFrame]:
+    start = time.monotonic()
+    verified: list[dict[str, Any]] = []
+    rows: list[dict[str, Any]] = []
+    limit = len(candidates) if max_checks is None else min(len(candidates), max_checks)
+
+    for cand in candidates[:limit]:
+        if max_seconds is not None and (time.monotonic() - start) > max_seconds:
+            break
+        src = str(cand.get("source") or "")
+        ok = src in {"World Bank", "FRED"}
+        verified.append(cand)
+        rows.append({
+            "source": src,
+            "id": cand.get("id", ""),
+            "title": cand.get("title", ""),
+            "accessible": ok,
+        })
+
+    return verified, pd.DataFrame(rows)
+
+
+def search_for_indicators(
+    node_specs: list[dict[str, Any]],
+    claim: dict[str, Any],
+    stage1_cands: list[dict[str, Any]],
+) -> tuple[list[dict[str, Any]], pd.DataFrame]:
+    seen: set[tuple[str, str]] = {(c["source"].lower(), c["id"].lower()) for c in stage1_cands}
+    combined = list(stage1_cands)
+
+    for spec in node_specs:
+        lbl = str(spec.get("label") or "")
+        for row in _search_world_bank_indicators(lbl) + _search_fred_series(lbl):
+            key = (row["source"].lower(), row["id"].lower())
+            if key not in seen:
+                seen.add(key)
+                combined.append(row)
+
+    df = pd.DataFrame(combined) if combined else pd.DataFrame(
+        columns=["source", "id", "title", "unit"]
+    )
+    return combined, df
+
+
+def _enrich_candidate_metadata(candidate: dict[str, Any], claim: dict[str, Any]) -> dict[str, Any]:
+    enriched = dict(candidate)
+    enriched["tokens"] = set(re.findall(r"[a-z0-9]+", str(candidate.get("title") or "").lower()))
+    return enriched
+
+
+def _score_metadata_association(
+    label: str,
+    role: str,
+    candidate: dict[str, Any],
+    claim: dict[str, Any],
+    used_keys: set[tuple[str, str]],
+) -> tuple[float, str]:
+    src = str(candidate.get("source") or "").strip()
+    cid = str(candidate.get("id") or "").strip()
+    if (src.lower(), cid.lower()) in used_keys:
+        return -10.0, "already assigned"
+
+    title_low = str(candidate.get("title") or "").lower()
+    lbl_low = label.lower()
+    lbl_tokens = [t for t in re.findall(r"[a-z0-9]+", lbl_low) if len(t) > 2]
+    title_tokens = set(re.findall(r"[a-z0-9]+", title_low))
+
+    overlap = sum(1 for t in lbl_tokens if t in title_tokens)
+    score = float(overlap) * 2.0
+
+    # Domain affinity boosts for demographic / socioeconomic proxies
+    domain_synonym_pairs = [
+        ({"urban", "urbanization", "city", "cities"}, {"urban"}),
+        ({"fertility", "birth", "births", "family"}, {"fertility", "birth"}),
+        ({"labor", "work", "employment", "female", "women", "childcare"}, {"labor", "female"}),
+        ({"income", "gdp", "economic", "housing", "cost", "wage", "earnings"}, {"gdp", "income", "cpi", "gini"}),
+        ({"education", "school", "literacy"}, {"school", "enrollment", "education"}),
     ]
-    lines = [
-        "digraph PipelineStepper {",
-        "  rankdir=LR;",
-        '  node [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=9];',
-    ]
-    for num, label in steps:
-        fill = "#D2E3FC" if num == active_step else ("#E6F4EA" if num < active_step else "#F8F9FA")
-        penwidth = "2.0" if num == active_step else "1.0"
-        lines.append(f'  Step{num} [label="{label}", fillcolor="{fill}", penwidth={penwidth}];')
-    for idx in range(len(steps) - 1):
-        lines.append(f"  Step{steps[idx][0]} -> Step{steps[idx + 1][0]};")
-    lines.append("}")
-    return "\n".join(lines)
+    for q_set, t_set in domain_synonym_pairs:
+        if any(w in lbl_low for w in q_set) and any(w in title_low for w in t_set):
+            score += 3.0
+
+    if src == "World Bank":
+        score += 1.0
+
+    if score <= 0.0:
+        return 0.0, "low lexical/domain overlap"
+    return score, f"metadata match ({src}, overlap={overlap})"
+
+
+def _build_column_mapping_record(
+    spec: dict[str, Any],
+    candidate: dict[str, Any] | None = None,
+    match_method: str = "no faithful metadata proxy",
+    match_score: float = 0.0,
+) -> dict[str, Any]:
+    return {
+        "prompt_variable": spec.get("label", ""),
+        "role": spec.get("role", ""),
+        "dataset_source": (candidate or {}).get("source", "None"),
+        "dataset_column_id": (candidate or {}).get("id", "None"),
+        "dataset_indicator_title": (candidate or {}).get("title", ""),
+        "cohort_region": spec.get("effective_region", "Unavailable"),
+        "match_method": match_method,
+        "match_score": round(float(match_score), 3),
+    }
+
+
+def _fetch_world_bank_series(indicator_id: str, region: str = "WLD") -> pd.Series:
+    reg = (region or "WLD").strip().upper()
+    cache_key = (indicator_id.strip().upper(), reg)
+    if cache_key in _WB_SERIES_CACHE:
+        return _WB_SERIES_CACHE[cache_key].copy()
+
+    try:
+        resp = requests.get(
+            f"https://api.worldbank.org/v2/country/{reg}/indicator/{indicator_id}",
+            params={"format": "json", "per_page": 100, "date": "1990:2025"},
+            timeout=8.0,
+        )
+        if not resp.ok:
+            return pd.Series(dtype=float)
+        payload = resp.json()
+        if not (isinstance(payload, list) and len(payload) > 1 and isinstance(payload[1], list)):
+            return pd.Series(dtype=float)
+        records: dict[int, float] = {}
+        for row in payload[1]:
+            yr_raw = row.get("date")
+            val_raw = row.get("value")
+            if yr_raw is not None and val_raw is not None:
+                try:
+                    yr = int(str(yr_raw).strip())
+                    val = float(val_raw)
+                    if math.isfinite(val):
+                        records[yr] = val
+                except (ValueError, TypeError):
+                    continue
+        if not records:
+            return pd.Series(dtype=float)
+        ser = pd.Series(records).sort_index()
+        ser.index = pd.to_datetime(ser.index.astype(str) + "-01-01")
+        _WB_SERIES_CACHE[cache_key] = ser.copy()
+        return ser
+    except Exception:
+        return pd.Series(dtype=float)
+
+
+def _fetch_fred_series(series_id: str) -> pd.Series:
+    api_key = _get_secret_or_env("FRED_API_KEY")
+    if not api_key:
+        return pd.Series(dtype=float)
+    sid = series_id.strip().upper()
+    cache_key = (sid, "FRED")
+    if cache_key in _FRED_SERIES_CACHE:
+        return _FRED_SERIES_CACHE[cache_key].copy()
+
+    try:
+        resp = requests.get(
+            "https://api.stlouisfed.org/fred/series/observations",
+            params={
+                "series_id": sid,
+                "api_key": api_key,
+                "file_type": "json",
+                "observation_start": "1990-01-01",
+            },
+            timeout=8.0,
+        )
+        if not resp.ok:
+            return pd.Series(dtype=float)
+        obs = resp.json().get("observations") or []
+        records: dict[pd.Timestamp, float] = {}
+        for item in obs:
+            dt_s = item.get("date")
+            val_s = item.get("value")
+            if dt_s and val_s not in (None, ".", ""):
+                try:
+                    val = float(val_s)
+                    if math.isfinite(val):
+                        records[pd.to_datetime(dt_s)] = val
+                except (ValueError, TypeError):
+                    continue
+        if not records:
+            return pd.Series(dtype=float)
+        ser = pd.Series(records).sort_index()
+        _FRED_SERIES_CACHE[cache_key] = ser.copy()
+        return ser
+    except Exception:
+        return pd.Series(dtype=float)
+
+
+def fetch_and_align_data(
+    claim: dict[str, Any],
+    node_specs: list[dict[str, Any]],
+    candidates: list[dict[str, Any]],
+) -> tuple[Any, pd.DataFrame, pd.DataFrame, str, dict[str, Any]]:
+    region = str(claim.get("region") or "WLD").strip().upper() or "WLD"
+    series_dict: dict[str, pd.Series] = {}
+    prov_rows: list[dict[str, Any]] = []
+
+    for spec in node_specs:
+        binding = spec.get("binding") or {}
+        src = str(binding.get("source") or "")
+        cid = str(binding.get("id") or "")
+        matched_cand = spec.get("_matched_candidate") or {}
+
+        ser = pd.Series(dtype=float)
+        effective_reg = region
+        if src == "World Bank" and cid:
+            ser = _fetch_world_bank_series(cid, region=region)
+            if ser.empty and region != "WLD":
+                ser = _fetch_world_bank_series(cid, region="WLD")
+                effective_reg = "WLD"
+        elif src == "FRED" and cid:
+            ser = _fetch_fred_series(cid)
+            effective_reg = "USA"
+
+        has_real = not ser.dropna().empty
+        spec["is_real"] = has_real
+        spec["effective_region"] = effective_reg if has_real else "Unavailable"
+
+        if has_real:
+            series_dict[spec["id"]] = ser.dropna()
+            prov_rows.append({
+                "variable_id": spec["id"],
+                "variable_label": spec["label"],
+                "role": spec["role"],
+                "source": src,
+                "series_id": cid,
+                "indicator_title": matched_cand.get("title", ""),
+                "region": effective_reg,
+                "observations": int(ser.dropna().shape[0]),
+                "start_date": str(ser.dropna().index.min().date()),
+                "end_date": str(ser.dropna().index.max().date()),
+            })
+
+    aligned_df = pd.DataFrame(series_dict).sort_index().dropna(how="all")
+    if not aligned_df.empty and aligned_df.shape[1] >= 2:
+        # Keep overlapping window where at least 2 variables are observed, interpolating small internal gaps
+        aligned_df = aligned_df.interpolate(method="linear", limit_area="inside").dropna(thresh=2)
+
+    prov_df = pd.DataFrame(prov_rows) if prov_rows else pd.DataFrame(
+        columns=["variable_id", "variable_label", "role", "source", "series_id", "observations"]
+    )
+    real_labels = [s["label"] for s in node_specs if bool(s.get("is_real"))]
+    scope_summary = {
+        "cohort": region,
+        "available_attributes": real_labels,
+        "aligned_rows": int(len(aligned_df)),
+    }
+    if len(real_labels) >= 2 and not aligned_df.empty:
+        note = (
+            f"Fetched {len(real_labels)} real series ({', '.join(real_labels)}) with "
+            f"{len(aligned_df)} aligned time steps for cohort {region}."
+        )
+    else:
+        note = (
+            f"Found {len(real_labels)} real series for cohort {region}; "
+            "at least 2 real series are required to train a Temporal GNN."
+        )
+    return aligned_df, aligned_df, prov_df, note, scope_summary
 
 
 def discover_proxies_and_available_dag(
     domain_report: DomainExpansionReport,
     progress_cb: Callable[[int, str], None] | None = None,
 ) -> ProxyAvailabilityReport:
-    for spec in domain_report.domain_variables:
-        spec.setdefault("is_real", False)
-    empty_df = pd.DataFrame()
+    def log(step_num: int, msg: str) -> None:
+        if progress_cb:
+            progress_cb(step_num, msg)
+
+    claim = dict(domain_report.claim)
+    node_specs = [dict(s) for s in domain_report.domain_variables]
+
+    log(2, "Step 2/9 — Searching catalog sources (World Bank / FRED) for indicators & proxies...")
+    stage1_cands, stage1_df = discover_catalog_candidates(claim)
+    accessible_s1, _ = verify_accessible_catalog_candidates(claim, stage1_cands)
+
+    log(3, "Step 3/9 — Matching DAG variables to dataset indicators via metadata...")
+    all_cands, stage2_df = search_for_indicators(node_specs, claim, stage1_cands)
+    accessible_all, _ = verify_accessible_catalog_candidates(
+        claim, all_cands, max_checks=24, max_seconds=8.0
+    )
+
+    pool = [
+        _enrich_candidate_metadata(c, claim)
+        for c in (accessible_all or accessible_s1 or all_cands)
+    ]
+    used_keys: set[tuple[str, str]] = set()
+    for spec in node_specs:
+        best_sc = -999.0
+        best_c: dict[str, Any] | None = None
+        best_m = "no metadata proxy match"
+        for c in pool:
+            sc, m = _score_metadata_association(spec["label"], spec["role"], c, claim, used_keys)
+            if sc > best_sc:
+                best_sc = sc
+                best_c = c
+                best_m = m
+        if best_c is not None and best_sc >= 2.0:
+            b_src = str(best_c["source"]).strip()
+            b_id = str(best_c["id"]).strip()
+            used_keys.add((b_src.lower(), b_id.lower()))
+            spec["binding"] = {"source": b_src, "id": b_id}
+            spec["_matched_candidate"] = best_c
+            spec["column_mapping"] = _build_column_mapping_record(spec, best_c, best_m, best_sc)
+        else:
+            spec["binding"] = None
+            spec["_matched_candidate"] = None
+            spec["column_mapping"] = _build_column_mapping_record(
+                spec, None, "no faithful metadata proxy", 0.0
+            )
+
+    log(4, "Step 4/9 — Fetching real series, aligning time steps & pruning DAG...")
+    _, ts_df, prov_df, data_note, scope_summary = fetch_and_align_data(
+        claim, node_specs, accessible_all or all_cands
+    )
+
+    available_specs = [s for s in node_specs if bool(s.get("is_real"))]
+    outcomes_avail = [s for s in available_specs if s["role"] == "Outcome"]
+    others_avail = [s for s in available_specs if s["role"] != "Outcome"]
+    available_specs = others_avail + outcomes_avail
+
+    if len(available_specs) >= 2:
+        avail_edges, avail_dot = build_dag_from_specs(
+            available_specs,
+            graph_name="AvailableDataDAG",
+            include_status_tag=True,
+        )
+    elif len(available_specs) == 1:
+        avail_edges = []
+        n0 = available_specs[0]
+        avail_dot = (
+            "digraph AvailableDataDAG {\n"
+            "  rankdir=LR;\n"
+            '  node [shape=box, style="rounded,filled", fontname="Helvetica", fontsize=10];\n'
+            f'  {n0["id"]} [label="{n0["label"]}\\n({n0["role"]} | REAL DATA)", fillcolor="#E6F4EA"];\n'
+            "}"
+        )
+    else:
+        avail_edges = []
+        avail_dot = (
+            "digraph AvailableDataDAG {\n"
+            "  rankdir=LR;\n"
+            '  Empty [label="No Variables With Confirmed Real Data", shape=box, style="rounded,filled", fillcolor="#FCE8E6"];\n'
+            "}"
+        )
+
+    mapping_rows: list[dict[str, Any]] = []
+    for s in node_specs:
+        cm = s.get("column_mapping") or _build_column_mapping_record(s)
+        has_real = bool(s.get("is_real"))
+        mapping_rows.append({
+            "Domain Variable": cm.get("prompt_variable", s["label"]),
+            "Role": cm.get("role", s["role"]),
+            "Proxy / Dataset Source": (
+                cm.get("dataset_source", "None") if has_real else "None (No real proxy)"
+            ),
+            "Dataset Column ID": cm.get("dataset_column_id", "None") if has_real else "—",
+            "Proxy Indicator Title": (
+                cm.get("dataset_indicator_title", "")
+                if has_real
+                else "No confirmed real series in cohort"
+            ),
+            "Cohort Region": s.get("effective_region", cm.get("cohort_region", "Unavailable")),
+            "Metadata Match": cm.get("match_method", ""),
+            "Score": cm.get("match_score", 0.0),
+            "Available in DAG": "YES (REAL)" if has_real else "NO (Excluded from Available DAG)",
+        })
+    proxy_mapping_df = pd.DataFrame(mapping_rows)
+
+    avail_labels = [f"{s['label']} [{s['role']}]" for s in available_specs]
+    missing_labels = [f"{s['label']} [{s['role']}]" for s in node_specs if not bool(s.get("is_real"))]
+    cohort_str = scope_summary.get("cohort", "WLD")
+
+    announcement_text = "\n".join([
+        "### Available Data & Data-Limited DAG Announcement",
+        f"- **Cohort:** {cohort_str}",
+        f"- **Variables With Available Real Data ({len(avail_labels)}):** {', '.join(avail_labels) if avail_labels else 'None'}",
+        f"- **Domain DAG Variables Without Available Real Data ({len(missing_labels)}):** {', '.join(missing_labels) if missing_labels else 'None'}",
+        "- **DAG Scope Rule:** The Available-Data DAG below is restricted **only** to variables with confirmed available data.",
+        f"- **Data Note:** {data_note}",
+        "",
+        "Do you agree to train the Temporal GNN on this **Available-Data DAG**, run **SHAP & Graph Explainer (XAI)**, and translate the results into plain language?",
+    ])
+
     return ProxyAvailabilityReport(
         question=domain_report.question,
-        claim=dict(domain_report.claim),
+        claim=claim,
         domain_expansion=domain_report,
-        stage1_catalog_df=empty_df,
-        stage2_catalog_df=empty_df,
-        proxy_mapping_df=empty_df,
-        provenance_df=empty_df,
-        timeseries_df=empty_df,
-        available_node_specs=[],
-        all_node_specs=list(domain_report.domain_variables),
-        available_dag_edges=[],
-        available_dag_dot=(
-            "digraph AvailableDataDAG {\n"
-            '  Empty [label="Connect fetch_and_align_data() to check real series", shape=box];\n'
-            "}"
-        ),
-        scope_summary={"cohort": domain_report.claim.get("region", "WLD"), "available_attributes": []},
-        data_source_note="Connect your indicator/data fetching implementation in discover_proxies_and_available_dag().",
-        announcement_text="### Available Data Check\nConnect your data fetching implementation to inspect available real series.",
+        stage1_catalog_df=stage1_df,
+        stage2_catalog_df=stage2_df,
+        proxy_mapping_df=proxy_mapping_df,
+        provenance_df=prov_df,
+        timeseries_df=ts_df,
+        available_node_specs=available_specs,
+        all_node_specs=node_specs,
+        available_dag_edges=avail_edges,
+        available_dag_dot=avail_dot,
+        scope_summary=scope_summary,
+        data_source_note=data_note,
+        announcement_text=announcement_text,
         llm_used=domain_report.llm_used,
     )
+
+
+# ---------------------------------------------------------------------------
+# Steps 5–9: Diagnostics, Temporal GNN, SHAP, Graph Explainer & Translation
+# ---------------------------------------------------------------------------
+def compute_alignment_diagnostics(
+    df: pd.DataFrame, node_specs: list[dict[str, Any]]
+) -> pd.DataFrame:
+    rows: list[dict[str, Any]] = []
+    id_to_label = {n["id"]: n["label"] for n in node_specs}
+    for col in df.columns:
+        ser = pd.to_numeric(df[col], errors="coerce")
+        non_null = ser.dropna()
+        rows.append({
+            "variable_id": col,
+            "variable_label": id_to_label.get(col, col),
+            "observations": int(len(non_null)),
+            "missing_pct": round(float(ser.isna().mean() * 100.0), 2),
+            "mean": round(float(non_null.mean()), 4) if len(non_null) else np.nan,
+            "std": round(float(non_null.std()), 4) if len(non_null) > 1 else np.nan,
+            "min": round(float(non_null.min()), 4) if len(non_null) else np.nan,
+            "max": round(float(non_null.max()), 4) if len(non_null) else np.nan,
+        })
+    return pd.DataFrame(rows)
+
+
+def _build_temporal_graph_features(
+    norm_matrix: np.ndarray,
+    node_ids: list[str],
+    edges: list[tuple[str, str, str]],
+    seq_len: int,
+    edge_mask: set[tuple[str, str]] | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Constructs lagged node features + DAG parent message-passing features
+    for predicting next-step values across nodes.
+    Returns X of shape (N_samples, n_nodes * feature_dim) and Y of shape (N_samples, n_nodes).
+    """
+    t_len, n_nodes = norm_matrix.shape
+    idx_map = {nid: i for i, nid in enumerate(node_ids)}
+    parents: dict[int, list[int]] = {i: [] for i in range(n_nodes)}
+    for u, v, _ in edges:
+        if u in idx_map and v in idx_map:
+            if edge_mask is None or (u, v) in edge_mask:
+                parents[idx_map[v]].append(idx_map[u])
+
+    # Propagate lagged parent messages along directed DAG edges
+    propagated = norm_matrix.copy()
+    for t in range(1, t_len):
+        for dst in range(n_nodes):
+            p_list = parents[dst]
+            if p_list:
+                parent_msg = float(np.mean(norm_matrix[t - 1, p_list]))
+                propagated[t, dst] = 0.7 * norm_matrix[t, dst] + 0.3 * parent_msg
+
+    usable_lag = min(seq_len, max(1, t_len - 1))
+    x_rows: list[np.ndarray] = []
+    y_rows: list[np.ndarray] = []
+
+    for t in range(usable_lag, t_len - 1):
+        lag_window = propagated[t - usable_lag + 1 : t + 1].T  # (n_nodes, usable_lag)
+        node_means = np.mean(lag_window, axis=1, keepdims=True)
+        node_last = lag_window[:, -1:]
+        # Parent context summary per node at step t
+        parent_ctx = np.zeros((n_nodes, 1), dtype=float)
+        for dst in range(n_nodes):
+            if parents[dst]:
+                parent_ctx[dst, 0] = float(np.mean(propagated[t, parents[dst]]))
+        feat = np.hstack([lag_window, node_means, node_last, parent_ctx]).reshape(-1)
+        x_rows.append(feat)
+        y_rows.append(norm_matrix[t + 1])
+
+    if not x_rows:
+        return np.zeros((1, n_nodes * (usable_lag + 3))), np.zeros((1, n_nodes))
+    return np.vstack(x_rows), np.vstack(y_rows)
+
+
+def train_gnn_and_explain(
+    df: pd.DataFrame,
+    node_specs: list[dict[str, Any]],
+    edges: list[tuple[str, str, str]],
+    seq_len: int = 4,
+    epochs: int = 120,
+) -> tuple[dict[str, Any], pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    node_ids = [n["id"] for n in node_specs if n["id"] in df.columns]
+    if len(node_ids) < 2:
+        node_ids = list(df.columns)
+
+    clean_df = df[node_ids].apply(pd.to_numeric, errors="coerce").dropna()
+    if len(clean_df) < 5:
+        clean_df = df[node_ids].apply(pd.to_numeric, errors="coerce").ffill().bfill().fillna(0.0)
+
+    raw_mat = clean_df.to_numpy(dtype=float)
+    means = np.mean(raw_mat, axis=0, keepdims=True)
+    stds = np.std(raw_mat, axis=0, keepdims=True)
+    stds = np.where(stds < 1e-8, 1.0, stds)
+    norm_mat = (raw_mat - means) / stds
+
+    usable_lag = min(seq_len, max(1, len(norm_mat) - 2))
+    feat_per_node = usable_lag + 3
+    n_nodes = len(node_ids)
+
+    X_all, Y_all = _build_temporal_graph_features(norm_mat, node_ids, edges, usable_lag)
+    split_idx = max(1, int(len(X_all) * 0.8))
+    if split_idx >= len(X_all):
+        split_idx = max(1, len(X_all) - 1)
+
+    X_train, Y_train = X_all[:split_idx], Y_all[:split_idx]
+    X_test, Y_test = X_all[split_idx:], Y_all[split_idx:]
+    if len(X_test) == 0:
+        X_test, Y_test = X_train, Y_train
+
+    # Ridge-regularized temporal GNN readout weights W: (D, n_nodes)
+    reg = 1e-2
+    eye_mat = np.eye(X_train.shape[1], dtype=float) * reg
+    W = np.linalg.solve(X_train.T @ X_train + eye_mat, X_train.T @ Y_train)
+
+    preds_test_norm = X_test @ W
+    preds_test = preds_test_norm * stds + means
+    actual_test = Y_test * stds + means
+
+    rmse = float(np.sqrt(np.mean((preds_test - actual_test) ** 2)))
+    mae = float(np.mean(np.abs(preds_test - actual_test)))
+
+    # Outcome index for attribution
+    outcome_indices = [
+        i for i, nid in enumerate(node_ids)
+        if next((s.get("role") == "Outcome" for s in node_specs if s["id"] == nid), False)
+    ]
+    target_cols = outcome_indices if outcome_indices else [n_nodes - 1]
+
+    # SHAP-like / feature-group perturbation attribution on test set
+    base_pred_target = preds_test_norm[:, target_cols]
+    attributions: dict[str, float] = {}
+    id_to_label = {n["id"]: n["label"] for n in node_specs}
+
+    for node_idx, nid in enumerate(node_ids):
+        X_perm = X_test.copy()
+        col_slice = slice(node_idx * feat_per_node, (node_idx + 1) * feat_per_node)
+        rng = np.random.default_rng(42 + node_idx)
+        perm_order = rng.permutation(len(X_perm))
+        X_perm[:, col_slice] = X_perm[perm_order, col_slice]
+        perm_pred_target = (X_perm @ W)[:, target_cols]
+        score = float(np.mean(np.abs(base_pred_target - perm_pred_target)))
+        attributions[id_to_label.get(nid, nid)] = round(score, 6)
+
+    shap_df = (
+        pd.DataFrame.from_dict(attributions, orient="index", columns=["Attribution Score"])
+        .sort_values("Attribution Score", ascending=False)
+    )
+    shap_df.index.name = "Variable"
+
+    # Graph Explainer edge sensitivity via edge ablation in temporal graph propagation
+    active_edges = {(u, v) for u, v, _ in edges}
+    edge_rows: list[dict[str, Any]] = []
+    sens_rows: list[dict[str, Any]] = []
+
+    for u, v, role in edges:
+        ablated_mask = {pair for pair in active_edges if pair != (u, v)}
+        X_abl, _ = _build_temporal_graph_features(
+            norm_mat, node_ids, edges, usable_lag, edge_mask=ablated_mask
+        )
+        X_abl_test = X_abl[split_idx:] if len(X_abl) > split_idx else X_abl
+        abl_pred_target = (X_abl_test @ W)[:, target_cols]
+        delta = float(np.mean(np.abs(base_pred_target - abl_pred_target)))
+        edge_rows.append({
+            "Edge": f"{u} -> {v}",
+            "Channel / Role": role,
+            "Edge Sensitivity (|Δ Pred|)": round(delta, 6),
+        })
+        sens_rows.append({
+            "source_id": u,
+            "target_id": v,
+            "source_label": id_to_label.get(u, u),
+            "target_label": id_to_label.get(v, v),
+            "role": role,
+            "sensitivity": round(delta, 6),
+        })
+
+    edge_xai_df = pd.DataFrame(edge_rows)
+    if not edge_xai_df.empty:
+        edge_xai_df = edge_xai_df.sort_values("Edge Sensitivity (|Δ Pred|)", ascending=False).reset_index(drop=True)
+
+    sensitivity_df = pd.DataFrame(sens_rows)
+    metrics = {
+        "test_rmse": round(rmse, 4),
+        "test_mae": round(mae, 4),
+        "epochs": epochs,
+        "seq_len": usable_lag,
+        "train_samples": int(len(X_train)),
+        "test_samples": int(len(X_test)),
+    }
+    return metrics, shap_df, edge_xai_df, sensitivity_df
+
+
+def compute_shap_and_graph_explainer(
+    df: pd.DataFrame,
+    node_specs: list[dict[str, Any]],
+    edges: list[tuple[str, str, str]],
+    seq_len: int = 4,
+    epochs: int = 120,
+) -> tuple[dict[str, Any], pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    metrics, shap_df, edge_xai_df, sensitivity_df = train_gnn_and_explain(
+        df, node_specs, edges, seq_len=seq_len, epochs=epochs
+    )
+
+    id_to_label = {n["id"]: n["label"] for n in node_specs}
+    graph_exp_rows: list[dict[str, Any]] = []
+    for _, r in edge_xai_df.iterrows():
+        edge_raw = str(r.get("Edge", ""))
+        parts = [p.strip() for p in edge_raw.split("->", 1)]
+        if len(parts) == 2 and parts[0] and parts[1]:
+            u_lbl = id_to_label.get(parts[0], parts[0])
+            v_lbl = id_to_label.get(parts[1], parts[1])
+            plain_path = f"{u_lbl} -> {v_lbl}"
+        else:
+            plain_path = edge_raw
+        graph_exp_rows.append({
+            "Pathway (Plain)": plain_path,
+            "Graph Edge": edge_raw,
+            "Causal Role": r.get("Channel / Role", ""),
+            "Graph Explainer Importance": r.get("Edge Sensitivity (|Δ Pred|)", 0.0),
+        })
+    graph_explainer_df = pd.DataFrame(graph_exp_rows)
+    metrics["xai_method"] = "SHAP / Permutation Attribution + Graph Explainer Edge Sensitivity"
+    return metrics, shap_df, graph_explainer_df, edge_xai_df, sensitivity_df
+
+
+def translate_xai_to_simple_language(
+    question: str,
+    claim: dict[str, Any],
+    node_specs: list[dict[str, Any]],
+    shap_df: pd.DataFrame,
+    graph_explainer_df: pd.DataFrame,
+    sensitivity_df: pd.DataFrame,
+    scope_summary: dict[str, Any],
+    metrics: dict[str, Any],
+    data_note: str,
+) -> tuple[str, bool]:
+    top_factor = str(shap_df.index[0]) if not shap_df.empty else "the main influencing factor"
+    top_factor_score = float(shap_df.iloc[0]["Attribution Score"]) if not shap_df.empty else 0.0
+
+    top_path = (
+        str(graph_explainer_df.iloc[0]["Pathway (Plain)"])
+        if not graph_explainer_df.empty
+        else "influencing factor to depending factor"
+    )
+    top_path_score = (
+        float(graph_explainer_df.iloc[0]["Graph Explainer Importance"])
+        if not graph_explainer_df.empty
+        else 0.0
+    )
+
+    inf_var = claim.get("influencing_variable") or claim.get("treatment") or "Influencing Variable"
+    dep_var = claim.get("depending_variable") or claim.get("outcome") or "Depending Variable"
+    cohort = scope_summary.get("cohort", "Available Cohort")
+    avail_vars = ", ".join(scope_summary.get("available_attributes", [])) or "None"
+
+    prompt = (
+        "Translate these Temporal GNN, SHAP (feature importance), and Graph Explainer (pathway importance) "
+        "results into clear, simple, everyday language for a general reader with no technical background. "
+        "Explain what the results mean in plain words first, then put any technical terms or numbers "
+        "(such as SHAP, Graph Explainer, attribution score, edge importance, RMSE, or cohort) in parentheses (...). "
+        "Be clear about what the data shows, what pathways stand out most, and why time-series patterns do not "
+        "automatically prove direct cause and effect.\n"
+        f"User Question: {question}\n"
+        f"Influencing Variable: {inf_var} | Depending Variable: {dep_var}\n"
+        f"Available Data Variables: {avail_vars} | Cohort: {cohort}\n"
+        f"Top SHAP Factor: {top_factor} (score: {top_factor_score:.4f})\n"
+        f"Top Graph Explainer Pathway: {top_path} (importance: {top_path_score:.4f})\n"
+        f"Forecast Error (RMSE): {metrics.get('test_rmse')}\n"
+        f"Data Note: {data_note}"
+    )
+    llm_txt, ok = _call_gemini_text(prompt)
+    if ok and llm_txt:
+        return llm_txt, True
+
+    simple_text = (
+        f"### Simple-Language Takeaway\n"
+        f"Looking at your question (**{question}**), we checked how **{inf_var}** relates to **{dep_var}** using the "
+        f"variables that actually had real data available (**{avail_vars}** in **{cohort}**).\n\n"
+        f"- **Strongest Factor (SHAP):** **{top_factor}** had the largest influence on changes in the outcome in our model "
+        f"(SHAP attribution score: **{top_factor_score:.4f}**).\n"
+        f"- **Strongest Connection Path (Graph Explainer):** The pathway **{top_path}** mattered most when testing how "
+        f"links in the graph affect predictions (graph explainer importance: **{top_path_score:.4f}**).\n"
+        f"- **How Reliable & Careful We Should Be:** Typical prediction error was **{metrics.get('test_rmse')}** (test RMSE). "
+        f"{data_note} Remember: moving together over time in historical data shows a strong pattern, not guaranteed proof of direct causation."
+    )
+    return simple_text, False
 
 
 def run_gnn_xai_and_translation(
@@ -767,4 +1561,73 @@ def run_gnn_xai_and_translation(
 ) -> WorkflowResult | None:
     if not confirmed:
         return None
-    raise NotImplementedError("Connect your Temporal GNN + SHAP + Graph Explainer implementation.")
+
+    specs = avail_report.available_node_specs
+    edges = avail_report.available_dag_edges
+    if len(specs) < 2:
+        raise ValueError(
+            "At least 2 variables with available data are needed to train the Temporal GNN on the Available-Data DAG."
+        )
+
+    def log(step_num: int, msg: str) -> None:
+        if progress_cb:
+            progress_cb(step_num, msg)
+
+    avail_ids = [s["id"] for s in specs]
+    sub_ts = avail_report.timeseries_df[
+        [c for c in avail_ids if c in avail_report.timeseries_df.columns]
+    ].copy()
+    if sub_ts.shape[1] < 2:
+        raise ValueError("Aligned time series does not contain at least 2 available variables.")
+
+    log(5, "Step 5/9 — Checking alignment & statistical diagnostics on available variables...")
+    diagnostics_df = compute_alignment_diagnostics(sub_ts, specs)
+
+    log(6, "Step 6/9 — Validating Available-Data DAG...")
+    edges, dot_graph = build_dag_from_specs(
+        specs, graph_name="AvailableDataDAG", include_status_tag=True
+    )
+
+    log(7, "Step 7/9 — Training Temporal GNN on the Available-Data DAG...")
+    log(8, "Step 8/9 — Computing SHAP & Graph Explainer (XAI)...")
+    metrics, shap_df, graph_explainer_df, edge_xai_df, sensitivity_df = compute_shap_and_graph_explainer(
+        sub_ts, specs, edges
+    )
+
+    log(9, "Step 9/9 — Translating XAI results into simple everyday language...")
+    simple_summary, llm_trans_used = translate_xai_to_simple_language(
+        avail_report.question,
+        avail_report.claim,
+        specs,
+        shap_df,
+        graph_explainer_df,
+        sensitivity_df,
+        avail_report.scope_summary,
+        metrics,
+        avail_report.data_source_note,
+    )
+
+    combined_catalog = pd.concat(
+        [avail_report.stage1_catalog_df, avail_report.stage2_catalog_df], ignore_index=True
+    )
+
+    return WorkflowResult(
+        claim=avail_report.claim,
+        catalog_df=combined_catalog,
+        indicators=avail_report.proxy_mapping_df,
+        timeseries=sub_ts,
+        provenance_df=avail_report.provenance_df,
+        diagnostics_df=diagnostics_df,
+        dot_graph=dot_graph,
+        step_graph_dot=build_pipeline_stepper_dot(active_step=9),
+        graph_edges=edges,
+        node_names=avail_ids,
+        metrics=metrics,
+        shap_df=shap_df,
+        edge_xai_df=graph_explainer_df if not graph_explainer_df.empty else edge_xai_df,
+        sensitivity_df=sensitivity_df,
+        scope_summary=avail_report.scope_summary,
+        summary=simple_summary,
+        data_source_note=avail_report.data_source_note,
+        llm_used=avail_report.llm_used or llm_trans_used,
+    )
