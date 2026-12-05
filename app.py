@@ -342,7 +342,7 @@ if avail is not None and st.session_state["workflow_result"] is None:
                 live_c1, live_c2 = st.columns(2)
                 live_rmse_spot = live_c1.empty()
                 live_unc_spot = live_c2.empty()
-                last_live_render = 0.0
+                live_state = {"last_render": 0.0}
                 t0 = _time.monotonic()
 
                 def _on_gnn_prog(step_num: int, msg: str) -> None:
@@ -351,12 +351,11 @@ if avail is not None and st.session_state["workflow_result"] is None:
                     stepper.graphviz_chart(build_pipeline_stepper_dot(active_step=step_num))
 
                 def _on_epoch_step(ep: int, total_ep: int, hist_df) -> None:
-                    nonlocal last_live_render
                     frac = 6.5 / 9.0 + (ep / max(1, total_ep)) * (1.5 / 9.0)
                     prog.progress(min(max(frac, 0.0), 1.0))
                     now = _time.monotonic()
-                    if (now - last_live_render) >= 0.25 or ep == total_ep:
-                        last_live_render = now
+                    if (now - live_state["last_render"]) >= 0.25 or ep == total_ep:
+                        live_state["last_render"] = now
                         if hist_df is not None and not hist_df.empty and "Epoch" in hist_df.columns:
                             idx_df = hist_df.set_index("Epoch")
                             live_rmse_spot.line_chart(idx_df[["Train RMSE", "Test RMSE"]])
