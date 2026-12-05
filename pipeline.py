@@ -303,21 +303,11 @@ def _call_groq_json(
     tokens = max(512, int(max_output_tokens))
     try:
         raw, err = _invoke_groq_chat(
-            prompt,
-            model_name,
-            api_key,
-            json_mode=True,
-            max_tokens=tokens,
-            force_json_schema=True,
+            prompt, model_name, api_key, json_mode=True, max_tokens=tokens, force_json_schema=True
         )
         if err and "json_validate_failed" in err:
             raw, err = _invoke_groq_chat(
-                prompt,
-                model_name,
-                api_key,
-                json_mode=True,
-                max_tokens=tokens,
-                force_json_schema=False,
+                prompt, model_name, api_key, json_mode=True, max_tokens=tokens, force_json_schema=False
             )
         if err or not raw:
             return None, err or f"Groq JSON failed for '{model_name}'."
@@ -329,7 +319,7 @@ def _call_groq_json(
 def _call_groq_text(
     prompt: str,
     model: str | None = None,
-    max_output_tokens: int = 1024,
+    max_output_tokens: int = 1200,
 ) -> tuple[str | None, str | None]:
     api_key = _get_groq_api_key()
     if not api_key:
@@ -337,7 +327,7 @@ def _call_groq_text(
     model_name = (model or "").strip() or _get_groq_model()
     try:
         return _invoke_groq_chat(
-            prompt, model_name, api_key, json_mode=False, max_tokens=max_output_tokens
+            prompt, model_name, api_key, json_mode=False, max_tokens=max(256, int(max_output_tokens))
         )
     except Exception as exc:
         return None, f"Groq connection/error ({model_name}): {type(exc).__name__}: {exc}"
@@ -374,7 +364,7 @@ def _invoke_ollama_chat(
 def _call_ollama_json(
     prompt: str,
     model: str | None = None,
-    max_output_tokens: int = 1024,
+    max_output_tokens: int = 1536,
 ) -> tuple[dict[str, Any] | None, str | None]:
     model_name = (model or "").strip() or _get_ollama_model()
     try:
@@ -389,7 +379,7 @@ def _call_ollama_json(
 def _call_ollama_text(
     prompt: str,
     model: str | None = None,
-    max_output_tokens: int = 1024,
+    max_output_tokens: int = 1200,
 ) -> tuple[str | None, str | None]:
     model_name = (model or "").strip() or _get_ollama_model()
     try:
@@ -480,7 +470,7 @@ def _invoke_gemini_text_once(
 def _call_gemini_text(
     prompt: str,
     model: str | None = None,
-    max_output_tokens: int = 1024,
+    max_output_tokens: int = 1200,
 ) -> tuple[str | None, str | None]:
     api_key = _get_gemini_api_key()
     if not api_key:
@@ -562,7 +552,7 @@ def _call_llm_json(
 
 def _call_llm_text(
     prompt: str,
-    max_output_tokens: int = 1024,
+    max_output_tokens: int = 1200,
 ) -> tuple[str | None, bool]:
     global _LAST_LLM_ERROR
     _LAST_LLM_ERROR = None
@@ -649,7 +639,7 @@ _BANNED_STANDALONE_LABELS = {
 
 
 def _clean_noun_phrase(raw_val: Any, fallback_phrase: str) -> str:
-    cleaned = re.sub(r"\s+", " ", str(raw_val or "")).strip(" \t\r\n\"'.,?!")
+    cleaned = re.sub(r"\s+", " ", str(raw_val or "")).strip(" \t\r\n\"\x27.,?!")
     if not cleaned or cleaned.lower() in _BANNED_STANDALONE_LABELS:
         return fallback_phrase
     return cleaned
@@ -974,15 +964,17 @@ Confirmed Influencing Variable: {inf_var}
 Confirmed Depending Variable: {dep_var}
 Region: {region}
 
-Respond strictly as JSON:
+Respond strictly with valid JSON matching this structure:
 {{
   "variables": [
-    {{"label": "string", "role": "Confounder" | "Mediator", "relation": "string"}}
+    {{"label": "GDP Per Capita", "role": "Confounder", "relation": "Upstream economic factor"}},
+    {{"label": "Female Labor Force Participation", "role": "Mediator", "relation": "Pathway linking cause and outcome"}}
   ],
   "edges": [
-    {{"from": "string", "to": "string", "relation": "string"}}
+    {{"from": "{inf_var}", "to": "Female Labor Force Participation", "relation": "Influences mediator"}},
+    {{"from": "Female Labor Force Participation", "to": "{dep_var}", "relation": "Affects outcome"}}
   ],
-  "extra_search_terms": ["string"]
+  "extra_search_terms": ["{inf_var}", "{dep_var}", "GDP per capita"]
 }}
 """
     llm_data, ok = _call_llm_json(prompt, max_output_tokens=1536)
@@ -2041,7 +2033,8 @@ def train_gnn_and_explain(
     lr = 0.015
     kl_weight = 1e-3 / max(1, len(X_train))
     history_rows: list[dict[str, Any]] = []
-    n_epochs = max(10, int(epochs))
+    n_epochs = max(10, min(1000, int(epochs)))
+    log_interval = max(1, n_epochs // 40)
 
     for ep in range(1, n_epochs + 1):
         grad_W_mean = np.zeros_like(W_mean)
@@ -2080,12 +2073,12 @@ def train_gnn_and_explain(
         W_var_mean -= lr * np.clip(grad_Wv_mean, -5.0, 5.0)
         W_var_log_std = np.clip(W_var_log_std - lr * np.clip(grad_Wv_log_std, -5.0, 5.0), -6.0, 0.2)
 
-        if ep == 1 or ep % max(1, n_epochs // 25) == 0 or ep == n_epochs:
+        if ep == 1 or ep % log_interval == 0 or ep == n_epochs:
             tr_out = _predict_bayesian_gnn(
-                X_train, W_mean, W_log_std, W_var_mean, W_var_log_std, means, stds, n_samples=12, seed=100 + ep
+                X_train, W_mean, W_log_std, W_var_mean, W_var_log_std, means, stds, n_samples=10, seed=100 + ep
             )
             va_out = _predict_bayesian_gnn(
-                X_test, W_mean, W_log_std, W_var_mean, W_var_log_std, means, stds, n_samples=12, seed=200 + ep
+                X_test, W_mean, W_log_std, W_var_mean, W_var_log_std, means, stds, n_samples=10, seed=200 + ep
             )
             actual_tr = Y_train * stds + means
             actual_va = Y_test * stds + means
@@ -2318,7 +2311,7 @@ def compute_shap_and_graph_explainer(
     )
 
 
-def _format_data_foundation_details(
+def _format_data_foundation_paragraph(
     provenance_df: pd.DataFrame | None,
     scope_summary: dict[str, Any],
     metrics: dict[str, Any],
@@ -2332,33 +2325,24 @@ def _format_data_foundation_details(
     test_samples = int(metrics.get("test_samples") or 0)
     date_range = str(scope_summary.get("date_range") or "historical time window")
 
-    series_lines: list[str] = []
+    series_parts: list[str] = []
     if provenance_df is not None and not provenance_df.empty:
         for _, r in provenance_df.iterrows():
             lbl = str(r.get("variable_label") or r.get("variable_id") or "")
             src = str(r.get("source") or "Unknown")
             sid = str(r.get("series_id") or "")
-            title = str(r.get("indicator_title") or "")
             reg = str(r.get("region") or requested_region)
             obs = int(r.get("observations") or 0)
-            s_dt = str(r.get("start_date") or "")
-            e_dt = str(r.get("end_date") or "")
-            span = f", {s_dt} to {e_dt}" if s_dt and e_dt else ""
-            series_lines.append(
-                f"  - **{lbl}**: `{src}` (`{sid}` — *{title}*, region `{reg}`, {obs} observations{span})"
-            )
+            series_parts.append(f"{lbl} via {src} ({sid}, region {reg}, {obs} observations)")
 
-    series_block = "\n".join(series_lines) if series_lines else f"  - {data_note}"
+    series_text = "; ".join(series_parts) if series_parts else data_note
     return (
-        f"- **Where the Data Comes From & Which Region:** Sourced from **{', '.join(sources)}** "
-        f"for requested region **`{requested_region}`** (actual series region(s) used: **`{', '.join(used_regions)}`**) "
-        f"across **{date_range}**.\n"
-        f"{series_block}\n"
-        f"- **How Many Samples Are in the Dataset:** **{aligned_rows}** aligned time-series rows/samples in total, "
-        f"forming **{train_samples}** training windows and **{test_samples}** test windows after lag-window alignment.\n"
-        f"- **Important Context on the Data:** Only variables with confirmed historical data are included in the "
-        f"Available-Data DAG (unmatched domain concepts are omitted rather than guessed). Historical co-movement "
-        f"and model sensitivity show statistical patterns in these proxy indicators—not guaranteed direct causation."
+        f"The underlying data comes from {', '.join(sources)} for requested region {requested_region} "
+        f"(actual series regions used: {', '.join(used_regions)}) over {date_range}, covering {series_text}. "
+        f"After alignment and lag-window construction, the dataset contains {aligned_rows} aligned time-series rows, "
+        f"split into {train_samples} training windows and {test_samples} test windows. "
+        f"Only variables with confirmed historical observations are included in the Available-Data DAG, and observed "
+        f"associations in these historical proxy series do not by themselves prove direct causation."
     )
 
 
@@ -2389,7 +2373,7 @@ def translate_xai_to_simple_language(
         else 0.0
     )
 
-    me_bullet = ""
+    me_sentence = ""
     top_me_summary = "none computed"
     if marginal_effects_df is not None and not marginal_effects_df.empty:
         top_me_row = marginal_effects_df.iloc[0]
@@ -2398,9 +2382,9 @@ def translate_xai_to_simple_language(
         me_raw = float(top_me_row.get("Raw Marginal Effect (Δv / Δu)", 0.0))
         me_dir = str(top_me_row.get("Direction", ""))
         top_me_summary = f"{me_edge}: std_effect={me_std:+.4f}, raw_effect={me_raw:+.4f} ({me_dir})"
-        me_bullet = (
-            f"- **Successor Marginal Effect:** Nudging **{me_edge}** shifts the successor variable in the "
-            f"**{me_dir}** direction (**{me_std:+.4f}** standardized / **{me_raw:+.4f}** raw units per unit change).\n"
+        me_sentence = (
+            f"Looking at direct graph connections, shifting {me_edge} produces a {me_dir} marginal effect "
+            f"({me_std:+.4f} standardized or {me_raw:+.4f} raw units). "
         )
 
     inf_var = claim.get("influencing_variable") or claim.get("treatment") or "Influencing Variable"
@@ -2411,26 +2395,19 @@ def translate_xai_to_simple_language(
     nmae_pct = metrics.get("test_nmae_pct", "—")
     ep_std = metrics.get("epistemic_std", "—")
     al_std = metrics.get("aleatoric_std", "—")
-    data_foundation = _format_data_foundation_details(provenance_df, scope_summary, metrics, data_note)
+    data_para = _format_data_foundation_paragraph(provenance_df, scope_summary, metrics, data_note)
 
-    simple_text = (
-        f"### Simple-Language Takeaway\n"
-        f"Looking at your question (**{question}**), we checked how **{inf_var}** relates to **{dep_var}** using the "
-        f"variables that actually had real data available (**{avail_vars}** in **{cohort}**).\n\n"
-        f"- **Strongest Factor (SHAP):** **{top_factor}** had the largest influence on changes in the outcome in our model "
-        f"(SHAP attribution score: **{top_factor_score:.4f}**).\n"
-        f"- **Strongest Connection Path (Graph Explainer):** The pathway **{top_path}** mattered most when testing how "
-        f"links in the graph affect predictions (graph explainer importance: **{top_path_score:.4f}**).\n"
-        f"{me_bullet}"
-        f"- **How Close Predictions Were (Error & Percent Measure):** Average absolute error was **{metrics.get('test_mae')}** "
-        f"(MAE — average size of prediction misses), root-mean-squared error was **{metrics.get('test_rmse')}** "
-        f"(RMSE — penalizes larger misses more), and relative error was **{mape_pct}%** MAPE "
-        f"(Mean Absolute Percentage Error — average percentage miss relative to actual values; normalized MAE is **{nmae_pct}%** of average magnitude).\n"
-        f"- **Bayesian Uncertainty (Scarce Data vs. Noise):** Epistemic uncertainty (model uncertainty from limited/scarce samples) "
-        f"is **{ep_std}** std, and aleatoric uncertainty (inherent data noise/variability) is **{al_std}** std.\n\n"
-        f"### About the Data Behind These Results\n"
-        f"{data_foundation}"
+    para_1 = (
+        f"For your question \"{question}\", the Bayesian Temporal GNN examined how {inf_var} relates to {dep_var} "
+        f"across the variables with confirmed data ({avail_vars}) in {cohort}. {top_factor} had the strongest "
+        f"SHAP attribution score ({top_factor_score:.4f}), while the pathway {top_path} had the highest Graph Explainer "
+        f"importance ({top_path_score:.4f}). {me_sentence}On the test set, average error was {metrics.get('test_mae')} "
+        f"MAE (average absolute miss), {metrics.get('test_rmse')} RMSE (root-mean-squared error, which penalizes "
+        f"larger misses more), and {mape_pct}% MAPE (mean absolute percentage error, alongside {nmae_pct}% normalized MAE). "
+        f"Bayesian uncertainty estimates show {ep_std} epistemic standard deviation (model uncertainty from limited data) "
+        f"and {al_std} aleatoric standard deviation (inherent data noise)."
     )
+    simple_text = f"{para_1}\n\n{data_para}"
 
     flag = (_get_secret_or_env("USE_LLM_SUMMARY") or "true").strip().lower()
     if flag in {"0", "false", "no", "off"}:
@@ -2438,12 +2415,11 @@ def translate_xai_to_simple_language(
 
     prompt = (
         "You are explaining data analysis results to an everyday reader with no statistics or machine learning background. "
-        "Write a clear, warm, well-structured summary in plain language with two short sections: "
-        "(1) What the Model Found (SHAP, Graph Explainer, marginal effects, prediction accuracy including MAE, RMSE, and percentage error, "
-        "and Bayesian epistemic vs. aleatoric uncertainty) "
-        "and (2) Where the Data Comes From & Sample Details (sources, region, sample count, date span, and caveats). "
-        "Do not invent numbers—only use the figures provided below. Explain technical terms briefly in parentheses when used, "
-        "and remind the reader gently that patterns in historical data do not by themselves prove direct cause and effect.\n\n"
+        "Write a clear, warm response strictly as two concise paragraphs (NO bullet lists and NO markdown tables). "
+        "Paragraph 1 should explain what the model found (top SHAP factor, top Graph Explainer pathway, marginal effect if given, "
+        "test MAE, RMSE, percentage error MAPE/normalized MAE, and Bayesian epistemic vs. aleatoric uncertainty in plain words). "
+        "Paragraph 2 should explain where the data comes from, which region, how many samples are in the dataset, date span, "
+        "and a gentle reminder that historical patterns do not prove direct causation. Do not invent numbers.\n\n"
         f"User Question: {question}\n"
         f"Influencing Variable: {inf_var} | Depending Variable: {dep_var}\n"
         f"Available Data Variables: {avail_vars} | Cohort: {cohort}\n"
@@ -2452,13 +2428,12 @@ def translate_xai_to_simple_language(
         f"Top Successor Marginal Effect: {top_me_summary}\n"
         f"Test MAE: {metrics.get('test_mae')} | Test RMSE: {metrics.get('test_rmse')} | "
         f"Test MAPE (%): {mape_pct}% | Normalized MAE (% of mean): {nmae_pct}%\n"
-        f"Epistemic Std (scarce-data model uncertainty): {ep_std} | Aleatoric Std (data noise): {al_std}\n"
-        f"Dataset & Provenance Details:\n{data_foundation}\n"
-        f"Data Note: {data_note}"
+        f"Epistemic Std: {ep_std} | Aleatoric Std: {al_std}\n"
+        f"Data Foundation: {data_para}"
     )
     llm_txt, ok = _call_llm_text(prompt, max_output_tokens=1200)
     if ok and llm_txt:
-        return llm_txt, True
+        return llm_txt.strip(), True
     return simple_text, False
 
 
