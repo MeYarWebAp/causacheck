@@ -64,11 +64,11 @@ with st.sidebar:
     st.header("LLM Engine Settings")
     provider_choice = st.selectbox(
         "Provider",
-        options=["groq", "ollama", "auto", "gemini", "fallback"],
+        options=["groq", "auto", "ollama", "gemini", "fallback"],
         format_func=lambda x: {
             "groq": "Groq API",
+            "auto": "Auto (Ollama -> Groq -> Gemini -> Fallback)",
             "ollama": "Ollama (Local — Free)",
-            "auto": "Auto (Ollama -> Gemini -> Fallback)",
             "gemini": "Gemini API",
             "fallback": "Heuristic / Offline Only",
         }.get(x, x),
@@ -391,11 +391,13 @@ if isinstance(res, WorkflowResult):
     st.markdown(res.summary)
 
     if res.metrics:
-        m_cols = st.columns(4)
+        m_cols = st.columns(5)
         m_cols[0].metric("Test RMSE", str(res.metrics.get("test_rmse", "—")))
         m_cols[1].metric("Test MAE", str(res.metrics.get("test_mae", "—")))
-        m_cols[2].metric("Lag Window", str(res.metrics.get("seq_len", "—")))
-        m_cols[3].metric("Test Samples", str(res.metrics.get("test_samples", "—")))
+        mape_val = res.metrics.get("test_mape_pct")
+        m_cols[2].metric("Test MAPE (%)", f"{mape_val}%" if mape_val is not None else "—")
+        m_cols[3].metric("Lag Window", str(res.metrics.get("seq_len", "—")))
+        m_cols[4].metric("Test Samples", str(res.metrics.get("test_samples", "—")))
 
     st.subheader("Available-Data DAG Used in Temporal GNN")
     st.graphviz_chart(res.dot_graph)
