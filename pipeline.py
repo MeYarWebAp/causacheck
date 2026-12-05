@@ -84,7 +84,7 @@ class WorkflowResult:
 
 
 # ---------------------------------------------------------------------------
-# Secrets, LLM Client, Retry/Backoff, Caches & Error Surfacing
+# Secrets, LLM Client, Fast Retry/Backoff, Caches & Error Surfacing
 # ---------------------------------------------------------------------------
 _LAST_LLM_ERROR: str | None = None
 _CLAIM_CACHE: dict[str, tuple[dict[str, Any], bool]] = {}
@@ -149,8 +149,8 @@ def _is_transient_unavailable(exc: Exception) -> bool:
 
 def _call_with_retry(
     fn: Callable[[], tuple[Any, str | None]],
-    max_retries: int = 3,
-    base_delay: float = 1.5,
+    max_retries: int = 1,
+    base_delay: float = 0.4,
 ) -> tuple[Any, str | None, bool]:
     last_err: str | None = None
     for attempt in range(max_retries + 1):
@@ -163,7 +163,7 @@ def _call_with_retry(
         except Exception as exc:
             last_err = f"{type(exc).__name__}: {exc}"
             if _is_transient_unavailable(exc) and attempt < max_retries:
-                sleep_for = base_delay * (2 ** attempt) + random.uniform(0.1, 0.6)
+                sleep_for = base_delay * (2 ** attempt) + random.uniform(0.05, 0.25)
                 time.sleep(sleep_for)
                 continue
             should_try_fallback = _is_quota_error(exc) or _is_transient_unavailable(exc)
@@ -204,7 +204,7 @@ def _invoke_gemini_json_once(
 def _call_gemini_json(
     prompt: str,
     model: str | None = None,
-    max_output_tokens: int = 8192,
+    max_output_tokens: int = 4096,
 ) -> tuple[dict[str, Any] | None, bool]:
     global _LAST_LLM_ERROR
     _LAST_LLM_ERROR = None
@@ -218,7 +218,9 @@ def _call_gemini_json(
 
     primary_model = (model or "").strip() or _get_gemini_model()
     parsed, err, should_try_fallback = _call_with_retry(
-        lambda: _invoke_gemini_json_once(prompt, primary_model, api_key, max_output_tokens)
+        lambda: _invoke_gemini_json_once(prompt, primary_model, api_key, max_output_tokens),
+        max_retries=1,
+        base_delay=0.4,
     )
     if parsed is not None:
         return parsed, True
@@ -227,8 +229,8 @@ def _call_gemini_json(
     if should_try_fallback and fallback_model:
         fb_parsed, fb_err, _ = _call_with_retry(
             lambda: _invoke_gemini_json_once(prompt, fallback_model, api_key, max_output_tokens),
-            max_retries=2,
-            base_delay=1.0,
+            max_retries=1,
+            base_delay=0.3,
         )
         if fb_parsed is not None:
             return fb_parsed, True
@@ -265,7 +267,7 @@ def _invoke_gemini_text_once(
 def _call_gemini_text(
     prompt: str,
     model: str | None = None,
-    max_output_tokens: int = 4096,
+    max_output_tokens: int = 1024,
 ) -> tuple[str | None, bool]:
     global _LAST_LLM_ERROR
     _LAST_LLM_ERROR = None
@@ -279,7 +281,9 @@ def _call_gemini_text(
 
     primary_model = (model or "").strip() or _get_gemini_model()
     txt, err, should_try_fallback = _call_with_retry(
-        lambda: _invoke_gemini_text_once(prompt, primary_model, api_key, max_output_tokens)
+        lambda: _invoke_gemini_text_once(prompt, primary_model, api_key, max_output_tokens),
+        max_retries=1,
+        base_delay=0.4,
     )
     if txt is not None:
         return txt, True
@@ -288,8 +292,8 @@ def _call_gemini_text(
     if should_try_fallback and fallback_model:
         fb_txt, fb_err, _ = _call_with_retry(
             lambda: _invoke_gemini_text_once(prompt, fallback_model, api_key, max_output_tokens),
-            max_retries=2,
-            base_delay=1.0,
+            max_retries=1,
+            base_delay=0.3,
         )
         if fb_txt is not None:
             return fb_txt, True
@@ -859,7 +863,7 @@ def _load_world_bank_catalog_slice() -> list[dict[str, Any]]:
         resp = requests.get(
             "https://api.worldbank.org/v2/source/2/indicator",
             params={"format": "json", "per_page": 250},
-            timeout=8.0,
+            timeout=6.0,
         )
         if resp.ok:
             payload = resp.json()
@@ -922,7 +926,7 @@ def _search_fred_series(query: str, limit: int = 8) -> list[dict[str, Any]]:
                 "file_type": "json",
                 "limit": limit,
             },
-            timeout=6.0,
+            timeout=5.0,
         )
         if not resp.ok:
             return []
@@ -1092,7 +1096,7 @@ def _fetch_world_bank_series(indicator_id: str, region: str = "WLD") -> pd.Serie
         resp = requests.get(
             f"https://api.worldbank.org/v2/country/{reg}/indicator/{indicator_id}",
             params={"format": "json", "per_page": 100, "date": "1985:2025"},
-            timeout=8.0,
+            timeout=6.0,
         )
         if not resp.ok:
             return pd.Series(dtype=float)
@@ -1139,7 +1143,7 @@ def _fetch_fred_series(series_id: str) -> pd.Series:
                 "file_type": "json",
                 "observation_start": "1985-01-01",
             },
-            timeout=8.0,
+            timeout=6.0,
         )
         if not resp.ok:
             return pd.Series(dtype=float)
@@ -1295,7 +1299,7 @@ def discover_proxies_and_available_dag(
     log(3, "Step 3/9 — Ranking top-K indicator proxies per DAG variable...")
     all_cands, stage2_df = search_for_indicators(node_specs, claim, stage1_cands)
     accessible_all, _ = verify_accessible_catalog_candidates(
-        claim, all_cands, max_checks=60, max_seconds=8.0
+        claim, all_cands, max_checks=60, max_seconds=6.0
     )
 
     pool = [
@@ -1663,25 +1667,6 @@ def translate_xai_to_simple_language(
     cohort = scope_summary.get("cohort", "Available Cohort")
     avail_vars = ", ".join(scope_summary.get("available_attributes", [])) or "None"
 
-    prompt = (
-        "Translate these Temporal GNN, SHAP (feature importance), and Graph Explainer (pathway importance) "
-        "results into clear, simple, everyday language for a general reader with no technical background. "
-        "Explain what the results mean in plain words first, then put any technical terms or numbers "
-        "(such as SHAP, Graph Explainer, attribution score, edge importance, RMSE, or cohort) in parentheses (...). "
-        "Be clear about what the data shows, what pathways stand out most, and why time-series patterns do not "
-        "automatically prove direct cause and effect.\n"
-        f"User Question: {question}\n"
-        f"Influencing Variable: {inf_var} | Depending Variable: {dep_var}\n"
-        f"Available Data Variables: {avail_vars} | Cohort: {cohort}\n"
-        f"Top SHAP Factor: {top_factor} (score: {top_factor_score:.4f})\n"
-        f"Top Graph Explainer Pathway: {top_path} (importance: {top_path_score:.4f})\n"
-        f"Forecast Error (RMSE): {metrics.get('test_rmse')}\n"
-        f"Data Note: {data_note}"
-    )
-    llm_txt, ok = _call_gemini_text(prompt)
-    if ok and llm_txt:
-        return llm_txt, True
-
     simple_text = (
         f"### Simple-Language Takeaway\n"
         f"Looking at your question (**{question}**), we checked how **{inf_var}** relates to **{dep_var}** using the "
@@ -1693,6 +1678,26 @@ def translate_xai_to_simple_language(
         f"- **How Reliable & Careful We Should Be:** Typical prediction error was **{metrics.get('test_rmse')}** (test RMSE). "
         f"{data_note} Remember: moving together over time in historical data shows a strong pattern, not guaranteed proof of direct causation."
     )
+
+    use_llm = (_get_secret_or_env("USE_LLM_SUMMARY") or "").lower() in {"1", "true", "yes"}
+    if not use_llm:
+        return simple_text, False
+
+    prompt = (
+        "Translate these Temporal GNN, SHAP (feature importance), and Graph Explainer (pathway importance) "
+        "results into clear, simple, everyday language for a general reader with no technical background. "
+        "Put technical terms or numbers in parentheses (...).\n"
+        f"User Question: {question}\n"
+        f"Influencing Variable: {inf_var} | Depending Variable: {dep_var}\n"
+        f"Available Data Variables: {avail_vars} | Cohort: {cohort}\n"
+        f"Top SHAP Factor: {top_factor} (score: {top_factor_score:.4f})\n"
+        f"Top Graph Explainer Pathway: {top_path} (importance: {top_path_score:.4f})\n"
+        f"Forecast Error (RMSE): {metrics.get('test_rmse')}\n"
+        f"Data Note: {data_note}"
+    )
+    llm_txt, ok = _call_gemini_text(prompt, max_output_tokens=1024)
+    if ok and llm_txt:
+        return llm_txt, True
     return simple_text, False
 
 
