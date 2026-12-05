@@ -8,19 +8,22 @@ import streamlit as st
 
 
 def _load_pipeline_module():
-    for candidate in ("pipeline.py", "pipeline-v13-clean.py", "pipeline-v13.py"):
-        p = Path(__file__).resolve().with_name(candidate)
-        if p.exists():
-            module_name = "causacheck_pipeline"
-            spec = importlib.util.spec_from_file_location(module_name, p)
-            if spec and spec.loader:
-                mod = importlib.util.module_from_spec(spec)
-                sys.modules[module_name] = mod
-                spec.loader.exec_module(mod)
-                return mod
-    import pipeline as mod  # type: ignore[no-redef]
+    try:
+        import pipeline as mod  # type: ignore[no-redef]
 
-    return mod
+        return mod
+    except ImportError:
+        for candidate in ("pipeline-v13-clean.py", "pipeline-v13.py"):
+            p = Path(__file__).resolve().with_name(candidate)
+            if p.exists():
+                module_name = "causacheck_pipeline"
+                spec = importlib.util.spec_from_file_location(module_name, p)
+                if spec and spec.loader:
+                    mod = importlib.util.module_from_spec(spec)
+                    sys.modules[module_name] = mod
+                    spec.loader.exec_module(mod)
+                    return mod
+        raise
 
 
 _pipe = _load_pipeline_module()
@@ -31,6 +34,21 @@ expand_domain_variables = _pipe.expand_domain_variables
 discover_proxies_and_available_dag = _pipe.discover_proxies_and_available_dag
 run_gnn_xai_and_translation = _pipe.run_gnn_xai_and_translation
 get_last_llm_error = getattr(_pipe, "get_last_llm_error", lambda: None)
+
+
+@st.cache_resource(show_spinner=False)
+def _cached_gnn_xai_run(
+    question: str,
+    inf_var: str,
+    dep_var: str,
+    region: str,
+    node_ids_tuple: tuple[str, ...],
+    edges_tuple: tuple[tuple[str, str, str], ...],
+    ts_signature: tuple[tuple[str, float, float], ...],
+    avail_report_obj: object,
+) -> WorkflowResult | None:
+    return run_gnn_xai_and_translation(avail_report_obj, confirmed=True)  # type: ignore[arg-type]
+
 
 st.set_page_config(
     page_title="causacheck — Interactive Domain-to-GNN Causal Engine",
@@ -50,6 +68,7 @@ _SESSION_DEFAULTS = {
     "availability_report": None,
     "workflow_result": None,
     "active_question": "",
+    "last_error": None,
 }
 for key, default in _SESSION_DEFAULTS.items():
     if key not in st.session_state:
@@ -62,7 +81,11 @@ def _reset_all_workflow_state() -> None:
     st.session_state["availability_report"] = None
     st.session_state["workflow_result"] = None
     st.session_state["active_question"] = ""
+    st.session_state["last_error"] = None
 
+
+if st.session_state["last_error"]:
+    st.error(st.session_state["last_error"])
 
 top_q_col, top_reset_col = st.columns([5, 1])
 with top_q_col:
@@ -84,13 +107,19 @@ if st.button("1. Extract Influencing & Depending Variables", type="primary", key
     if not q_clean:
         st.warning("Please enter a question first.")
         st.stop()
-    with st.spinner("Extracting influencing and depending variables..."):
-        st.session_state["extraction_report"] = extract_initial_variables(q_clean)
+    st.session_state["last_error"] = None
+    try:
+        with st.spinner("Extracting influencing and depending variables..."):
+            ext_res = extract_initial_variables(q_clean)
+        st.session_state["extraction_report"] = ext_res
         st.session_state["domain_report"] = None
         st.session_state["availability_report"] = None
         st.session_state["workflow_result"] = None
         st.session_state["active_question"] = q_clean
-    st.rerun()
+        st.rerun()
+    except Exception as exc:
+        st.session_state["last_error"] = f"Step 1 failed: {type(exc).__name__}: {exc}"
+        st.exception(exc)
 
 current_step = 1
 if isinstance(st.session_state["workflow_result"], WorkflowResult):
@@ -138,15 +167,21 @@ if ext is not None and st.session_state["domain_report"] is None:
         type="primary",
         key="btn_step1_confirm",
     ):
-        with st.spinner("Expanding domain variables and building domain DAG..."):
-            st.session_state["domain_report"] = expand_domain_variables(
-                ext,
-                confirmed_influencing=inf_input,
-                confirmed_depending=dep_input,
-            )
+        st.session_state["last_error"] = None
+        try:
+            with st.spinner("Expanding domain variables and building domain DAG..."):
+                dom_res = expand_domain_variables(
+                    ext,
+                    confirmed_influencing=inf_input,
+                    confirmed_depending=dep_input,
+                )
+            st.session_state["domain_report"] = dom_res
             st.session_state["availability_report"] = None
             st.session_state["workflow_result"] = None
-        st.rerun()
+            st.rerun()
+        except Exception as exc:
+            st.session_state["last_error"] = f"Step 2 failed: {type(exc).__name__}: {exc}"
+            st.exception(exc)
 
 # ---------------------------------------------------------------------------
 # Step 2: Domain Knowledge Expansion & Domain DAG
@@ -189,6 +224,7 @@ if dom is not None and st.session_state["availability_report"] is None:
             st.session_state["domain_report"] = None
             st.session_state["availability_report"] = None
             st.session_state["workflow_result"] = None
+            st.session_state["last_error"] = None
             st.rerun()
     with col_next:
         if st.button(
@@ -196,18 +232,23 @@ if dom is not None and st.session_state["availability_report"] is None:
             type="primary",
             key="btn_step2_check_proxies",
         ):
-            prog = st.progress(0.25)
-            status = st.status("Searching data sources & matching metadata proxies...", expanded=True)
+            st.session_state["last_error"] = None
+            try:
+                prog = st.progress(0.25)
+                status = st.status("Searching data sources & matching metadata proxies...", expanded=True)
 
-            def _on_proxy_prog(step_num: int, msg: str) -> None:
-                prog.progress(min(max(step_num / 9.0, 0.0), 1.0))
-                status.write(msg)
+                def _on_proxy_prog(step_num: int, msg: str) -> None:
+                    prog.progress(min(max(step_num / 9.0, 0.0), 1.0))
+                    status.write(msg)
 
-            avail = discover_proxies_and_available_dag(dom, progress_cb=_on_proxy_prog)
-            st.session_state["availability_report"] = avail
-            st.session_state["workflow_result"] = None
-            status.update(label="Data & proxy check complete", state="complete", expanded=False)
-            st.rerun()
+                avail = discover_proxies_and_available_dag(dom, progress_cb=_on_proxy_prog)
+                st.session_state["availability_report"] = avail
+                st.session_state["workflow_result"] = None
+                status.update(label="Data & proxy check complete", state="complete", expanded=False)
+                st.rerun()
+            except Exception as exc:
+                st.session_state["last_error"] = f"Steps 3–4 failed: {type(exc).__name__}: {exc}"
+                st.exception(exc)
 
 # ---------------------------------------------------------------------------
 # Step 3/4: Proxy Availability & Available-Data DAG Confirmation
@@ -230,6 +271,7 @@ if avail is not None and st.session_state["workflow_result"] is None:
         if st.button("Back to Step 2", key="btn_back_to_step2"):
             st.session_state["availability_report"] = None
             st.session_state["workflow_result"] = None
+            st.session_state["last_error"] = None
             st.rerun()
     with col_train:
         if not can_train:
@@ -242,24 +284,51 @@ if avail is not None and st.session_state["workflow_result"] is None:
             type="primary",
             key="btn_run_step5_9",
         ):
-            prog = st.progress(4 / 9.0)
-            status = st.status("Training Temporal GNN & running XAI...", expanded=True)
-            t0 = _time.monotonic()
+            st.session_state["last_error"] = None
+            try:
+                prog = st.progress(4 / 9.0)
+                status = st.status("Training Temporal GNN & running XAI...", expanded=True)
+                t0 = _time.monotonic()
 
-            def _on_gnn_prog(step_num: int, msg: str) -> None:
-                prog.progress(min(max(step_num / 9.0, 0.0), 1.0))
-                status.write(f"[{_time.monotonic() - t0:.1f}s] {msg}")
-                stepper.graphviz_chart(build_pipeline_stepper_dot(active_step=step_num))
+                def _on_gnn_prog(step_num: int, msg: str) -> None:
+                    prog.progress(min(max(step_num / 9.0, 0.0), 1.0))
+                    status.write(f"[{_time.monotonic() - t0:.1f}s] {msg}")
+                    stepper.graphviz_chart(build_pipeline_stepper_dot(active_step=step_num))
 
-            res = run_gnn_xai_and_translation(avail, confirmed=True, progress_cb=_on_gnn_prog)
-            st.session_state["workflow_result"] = res
-            prog.progress(1.0)
-            status.update(
-                label="Completed Temporal GNN, SHAP & Graph Explainer, and simple-language translation",
-                state="complete",
-                expanded=False,
-            )
-            st.rerun()
+                ts_df = avail.timeseries_df
+                ts_sig = tuple(
+                    (
+                        str(col),
+                        float(ts_df[col].dropna().iloc[-1]) if not ts_df.empty and col in ts_df and not ts_df[col].dropna().empty else 0.0,
+                        float(len(ts_df[col].dropna())) if not ts_df.empty and col in ts_df else 0.0,
+                    )
+                    for col in sorted(ts_df.columns)
+                ) if hasattr(ts_df, "columns") else ()
+
+                res = _cached_gnn_xai_run(
+                    question=avail.question,
+                    inf_var=str(avail.claim.get("influencing_variable") or ""),
+                    dep_var=str(avail.claim.get("depending_variable") or ""),
+                    region=str(avail.claim.get("region") or "WLD"),
+                    node_ids_tuple=tuple(s["id"] for s in avail.available_node_specs),
+                    edges_tuple=tuple(avail.available_dag_edges),
+                    ts_signature=ts_sig,
+                    avail_report_obj=avail,
+                )
+                if res is None:
+                    res = run_gnn_xai_and_translation(avail, confirmed=True, progress_cb=_on_gnn_prog)
+
+                st.session_state["workflow_result"] = res
+                prog.progress(1.0)
+                status.update(
+                    label="Completed Temporal GNN, SHAP & Graph Explainer, and simple-language translation",
+                    state="complete",
+                    expanded=False,
+                )
+                st.rerun()
+            except Exception as exc:
+                st.session_state["last_error"] = f"Steps 5–9 failed: {type(exc).__name__}: {exc}"
+                st.exception(exc)
 
 # ---------------------------------------------------------------------------
 # Step 5-9: Final Results
