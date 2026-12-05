@@ -34,6 +34,8 @@ expand_domain_variables = _pipe.expand_domain_variables
 discover_proxies_and_available_dag = _pipe.discover_proxies_and_available_dag
 run_gnn_xai_and_translation = _pipe.run_gnn_xai_and_translation
 get_last_llm_error = getattr(_pipe, "get_last_llm_error", lambda: None)
+set_runtime_llm_config = getattr(_pipe, "set_runtime_llm_config", lambda **_: None)
+clear_llm_caches = getattr(_pipe, "clear_llm_caches", lambda: None)
 
 
 @st.cache_resource(show_spinner=False)
@@ -54,6 +56,32 @@ st.set_page_config(
     page_title="causacheck — Interactive Domain-to-GNN Causal Engine",
     layout="wide",
 )
+
+with st.sidebar:
+    st.header("LLM Engine Settings")
+    provider_choice = st.selectbox(
+        "Provider",
+        options=["ollama", "auto", "gemini", "fallback"],
+        format_func=lambda x: {
+            "ollama": "Ollama (Local — Free)",
+            "auto": "Auto (Ollama -> Gemini -> Fallback)",
+            "gemini": "Gemini API",
+            "fallback": "Heuristic / Offline Only",
+        }.get(x, x),
+        index=0,
+        key="llm_provider_select",
+    )
+    ollama_model_input = st.text_input(
+        "Ollama Model",
+        value="llama3.2",
+        help="Must be pulled in Ollama (e.g., llama3.2, gemma3:4b, qwen3.5:9b)",
+        key="ollama_model_input",
+    )
+    if st.button("Clear LLM Cache", key="btn_clear_llm_cache"):
+        clear_llm_caches()
+        st.success("Cleared cached LLM outputs.")
+
+set_runtime_llm_config(provider=provider_choice, ollama_model=ollama_model_input)
 
 st.title("causacheck")
 st.caption(
