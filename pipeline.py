@@ -524,6 +524,13 @@ def _call_llm_json(
             _LAST_LLM_ERROR = " | ".join(errors)
             return None, False
 
+    if mode in ("groq", "auto") and _get_groq_api_key():
+        parsed, err = _call_groq_json(prompt, max_output_tokens=max_output_tokens)
+        if parsed is not None:
+            return parsed, True
+        if err:
+            errors.append(err)
+
     if mode in ("gemini", "auto"):
         parsed, err = _call_gemini_json(prompt, max_output_tokens=max_output_tokens)
         if parsed is not None:
@@ -565,6 +572,13 @@ def _call_llm_text(
         if mode == "ollama":
             _LAST_LLM_ERROR = " | ".join(errors)
             return None, False
+
+    if mode in ("groq", "auto") and _get_groq_api_key():
+        txt, err = _call_groq_text(prompt, max_output_tokens=max_output_tokens)
+        if txt is not None:
+            return txt, True
+        if err:
+            errors.append(err)
 
     if mode in ("gemini", "auto"):
         txt, err = _call_gemini_text(prompt, max_output_tokens=max_output_tokens)
@@ -1542,15 +1556,25 @@ def fetch_and_align_data(
         columns=["variable_id", "variable_label", "role", "source", "series_id", "observations"]
     )
     real_labels = [s["label"] for s in node_specs if bool(s.get("is_real"))]
+    used_regions = sorted({str(r.get("region")) for r in prov_rows if r.get("region")})
+    used_sources = sorted({str(r.get("source")) for r in prov_rows if r.get("source")})
+    date_start = str(aligned_df.index.min().date()) if not aligned_df.empty else "N/A"
+    date_end = str(aligned_df.index.max().date()) if not aligned_df.empty else "N/A"
+
     scope_summary = {
         "cohort": region,
+        "used_regions": used_regions,
+        "sources": used_sources,
         "available_attributes": real_labels,
         "aligned_rows": int(len(aligned_df)),
+        "date_range": f"{date_start} to {date_end}",
     }
     if len(real_labels) >= 2 and not aligned_df.empty:
+        src_str = ", ".join(used_sources) if used_sources else "public statistical APIs"
+        reg_str = ", ".join(used_regions) if used_regions else region
         note = (
-            f"Fetched {len(real_labels)} real series ({f', '.join(real_labels)}) with "
-            f"{len(aligned_df)} aligned time steps for cohort {region}."
+            f"Fetched {len(real_labels)} real proxy series ({', '.join(real_labels)}) from {src_str} "
+            f"for region(s) {reg_str} with {len(aligned_df)} aligned samples ({date_start} to {date_end})."
         )
     else:
         note = (
@@ -1938,6 +1962,18 @@ def train_gnn_and_explain(
     rmse = float(np.sqrt(np.mean((preds_test - actual_test) ** 2)))
     mae = float(np.mean(np.abs(preds_test - actual_test)))
 
+    nonzero_mask = np.abs(actual_test) > 1e-8
+    if np.any(nonzero_mask):
+        mape_pct = float(
+            np.mean(np.abs((preds_test[nonzero_mask] - actual_test[nonzero_mask]) / actual_test[nonzero_mask]))
+            * 100.0
+        )
+    else:
+        mape_pct = 0.0
+
+    mean_abs_actual = float(np.mean(np.abs(actual_test)))
+    nmae_pct = float((mae / mean_abs_actual) * 100.0) if mean_abs_actual > 1e-8 else 0.0
+
     outcome_indices = [
         i for i, nid in enumerate(node_ids)
         if next((s.get("role") == "Outcome" for s in node_specs if s["id"] == nid), False)
@@ -2013,6 +2049,9 @@ def train_gnn_and_explain(
     metrics = {
         "test_rmse": round(rmse, 4),
         "test_mae": round(mae, 4),
+        "test_mape_pct": round(mape_pct, 2),
+        "test_nmae_pct": round(nmae_pct, 2),
+        "aligned_samples": int(len(clean_df)),
         "epochs": epochs,
         "seq_len": usable_lag,
         "train_samples": int(len(X_train)),
@@ -2056,6 +2095,50 @@ def compute_shap_and_graph_explainer(
     return metrics, shap_df, graph_explainer_df, edge_xai_df, marginal_effects_df, sensitivity_df
 
 
+def _format_data_foundation_details(
+    provenance_df: pd.DataFrame | None,
+    scope_summary: dict[str, Any],
+    metrics: dict[str, Any],
+    data_note: str,
+) -> str:
+    requested_region = str(scope_summary.get("cohort") or "WLD")
+    used_regions = scope_summary.get("used_regions") or [requested_region]
+    sources = scope_summary.get("sources") or ["World Bank"]
+    aligned_rows = int(scope_summary.get("aligned_rows") or metrics.get("aligned_samples") or 0)
+    train_samples = int(metrics.get("train_samples") or 0)
+    test_samples = int(metrics.get("test_samples") or 0)
+    date_range = str(scope_summary.get("date_range") or "historical time window")
+
+    series_lines: list[str] = []
+    if provenance_df is not None and not provenance_df.empty:
+        for _, r in provenance_df.iterrows():
+            lbl = str(r.get("variable_label") or r.get("variable_id") or "")
+            src = str(r.get("source") or "Unknown")
+            sid = str(r.get("series_id") or "")
+            title = str(r.get("indicator_title") or "")
+            reg = str(r.get("region") or requested_region)
+            obs = int(r.get("observations") or 0)
+            s_dt = str(r.get("start_date") or "")
+            e_dt = str(r.get("end_date") or "")
+            span = f", {s_dt} to {e_dt}" if s_dt and e_dt else ""
+            series_lines.append(
+                f"  - **{lbl}**: `{src}` (`{sid}` — *{title}*, region `{reg}`, {obs} observations{span})"
+            )
+
+    series_block = "\n".join(series_lines) if series_lines else f"  - {data_note}"
+    return (
+        f"- **Where the Data Comes From & Which Region:** Sourced from **{', '.join(sources)}** "
+        f"for requested region **`{requested_region}`** (actual series region(s) used: **`{', '.join(used_regions)}`**) "
+        f"across **{date_range}**.\n"
+        f"{series_block}\n"
+        f"- **How Many Samples Are in the Dataset:** **{aligned_rows}** aligned time-series rows/samples in total, "
+        f"forming **{train_samples}** training windows and **{test_samples}** test windows after lag-window alignment.\n"
+        f"- **Important Context on the Data:** Only variables with confirmed historical data are included in the "
+        f"Available-Data DAG (unmatched domain concepts are omitted rather than guessed). Historical co-movement "
+        f"and model sensitivity show statistical patterns in these proxy indicators—not guaranteed direct causation."
+    )
+
+
 def translate_xai_to_simple_language(
     question: str,
     claim: dict[str, Any],
@@ -2067,6 +2150,7 @@ def translate_xai_to_simple_language(
     metrics: dict[str, Any],
     data_note: str,
     marginal_effects_df: pd.DataFrame | None = None,
+    provenance_df: pd.DataFrame | None = None,
 ) -> tuple[str, bool]:
     top_factor = str(shap_df.index[0]) if not shap_df.empty else "the main influencing factor"
     top_factor_score = float(shap_df.iloc[0]["Attribution Score"]) if not shap_df.empty else 0.0
@@ -2100,6 +2184,9 @@ def translate_xai_to_simple_language(
     dep_var = claim.get("depending_variable") or claim.get("outcome") or "Depending Variable"
     cohort = scope_summary.get("cohort", "Available Cohort")
     avail_vars = ", ".join(scope_summary.get("available_attributes", [])) or "None"
+    mape_pct = metrics.get("test_mape_pct", "—")
+    nmae_pct = metrics.get("test_nmae_pct", "—")
+    data_foundation = _format_data_foundation_details(provenance_df, scope_summary, metrics, data_note)
 
     simple_text = (
         f"### Simple-Language Takeaway\n"
@@ -2110,8 +2197,12 @@ def translate_xai_to_simple_language(
         f"- **Strongest Connection Path (Graph Explainer):** The pathway **{top_path}** mattered most when testing how "
         f"links in the graph affect predictions (graph explainer importance: **{top_path_score:.4f}**).\n"
         f"{me_bullet}"
-        f"- **How Reliable & Careful We Should Be:** Typical prediction error was **{metrics.get('test_rmse')}** (test RMSE). "
-        f"{data_note} Remember: moving together over time in historical data shows a strong pattern, not guaranteed proof of direct causation."
+        f"- **How Close Predictions Were (Error & Percent Measure):** Average absolute error was **{metrics.get('test_mae')}** "
+        f"(MAE — average size of prediction misses), root-mean-squared error was **{metrics.get('test_rmse')}** "
+        f"(RMSE — penalizes larger misses more), and relative error was **{mape_pct}%** MAPE "
+        f"(Mean Absolute Percentage Error — average percentage miss relative to actual values; normalized MAE is **{nmae_pct}%** of average magnitude).\n\n"
+        f"### About the Data Behind These Results\n"
+        f"{data_foundation}"
     )
 
     flag = (_get_secret_or_env("USE_LLM_SUMMARY") or "true").strip().lower()
@@ -2120,19 +2211,23 @@ def translate_xai_to_simple_language(
 
     prompt = (
         "You are explaining data analysis results to an everyday reader with no statistics or machine learning background. "
-        "Write a clear, warm, concise summary in plain language. Do not invent numbers—only use the figures provided below. "
-        "Explain technical terms briefly in parentheses when used, and remind the reader gently that patterns in "
-        "historical data do not by themselves prove direct cause and effect.\n\n"
+        "Write a clear, warm, well-structured summary in plain language with two short sections: "
+        "(1) What the Model Found (SHAP, Graph Explainer, marginal effects, and prediction accuracy including MAE, RMSE, and percentage error) "
+        "and (2) Where the Data Comes From & Sample Details (sources, region, sample count, date span, and caveats). "
+        "Do not invent numbers—only use the figures provided below. Explain technical terms briefly in parentheses when used, "
+        "and remind the reader gently that patterns in historical data do not by themselves prove direct cause and effect.\n\n"
         f"User Question: {question}\n"
         f"Influencing Variable: {inf_var} | Depending Variable: {dep_var}\n"
         f"Available Data Variables: {avail_vars} | Cohort: {cohort}\n"
         f"Top SHAP Factor: {top_factor} (attribution score: {top_factor_score:.4f})\n"
         f"Top Graph Explainer Pathway: {top_path} (importance score: {top_path_score:.4f})\n"
         f"Top Successor Marginal Effect: {top_me_summary}\n"
-        f"Typical Forecast Error (test RMSE): {metrics.get('test_rmse')}\n"
+        f"Test MAE: {metrics.get('test_mae')} | Test RMSE: {metrics.get('test_rmse')} | "
+        f"Test MAPE (%): {mape_pct}% | Normalized MAE (% of mean): {nmae_pct}%\n"
+        f"Dataset & Provenance Details:\n{data_foundation}\n"
         f"Data Note: {data_note}"
     )
-    llm_txt, ok = _call_llm_text(prompt, max_output_tokens=1024)
+    llm_txt, ok = _call_llm_text(prompt, max_output_tokens=1200)
     if ok and llm_txt:
         return llm_txt, True
     return simple_text, False
@@ -2195,6 +2290,7 @@ def run_gnn_xai_and_translation(
         metrics,
         avail_report.data_source_note,
         marginal_effects_df=marginal_effects_df,
+        provenance_df=avail_report.provenance_df,
     )
 
     combined_catalog = pd.concat(
