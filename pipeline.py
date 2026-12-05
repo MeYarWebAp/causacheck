@@ -69,6 +69,8 @@ class WorkflowResult:
     timeseries: pd.DataFrame = field(default_factory=pd.DataFrame)
     provenance_df: pd.DataFrame = field(default_factory=pd.DataFrame)
     diagnostics_df: pd.DataFrame = field(default_factory=pd.DataFrame)
+    epoch_history_df: pd.DataFrame = field(default_factory=pd.DataFrame)
+    uncertainty_df: pd.DataFrame = field(default_factory=pd.DataFrame)
     dot_graph: str = ""
     step_graph_dot: str = ""
     graph_edges: list[tuple[str, str, str]] = field(default_factory=list)
@@ -1579,7 +1581,7 @@ def fetch_and_align_data(
     else:
         note = (
             f"Found {len(real_labels)} real series for cohort {region}; "
-            "at least 2 real series are required to train a Temporal GNN."
+            "at least 2 real series are required to train a Bayesian Temporal GNN."
         )
     return aligned_df, aligned_df, prov_df, note, scope_summary
 
@@ -1702,7 +1704,7 @@ def discover_proxies_and_available_dag(
         "- **DAG Scope Rule:** The Available-Data DAG below is restricted **only** to variables with confirmed available data.",
         f"- **Data Note:** {data_note}",
         "",
-        "Do you agree to train the Temporal GNN on this **Available-Data DAG**, run **SHAP & Graph Explainer (XAI)**, and translate the results into plain language?",
+        "Do you agree to train the Bayesian Temporal GNN on this **Available-Data DAG**, run **SHAP & Graph Explainer (XAI)**, and translate the results into plain language?",
     ])
 
     return ProxyAvailabilityReport(
@@ -1726,7 +1728,7 @@ def discover_proxies_and_available_dag(
 
 
 # ---------------------------------------------------------------------------
-# Steps 5–9: Diagnostics, Temporal GNN, Marginal Effects, XAI & Translation
+# Steps 5–9: Diagnostics, Bayesian Temporal GNN, Marginal Effects, XAI & Translation
 # ---------------------------------------------------------------------------
 def compute_alignment_diagnostics(
     df: pd.DataFrame, node_specs: list[dict[str, Any]]
@@ -1916,13 +1918,73 @@ def compute_marginal_effects(
     return df_me
 
 
+def _sample_bayesian_weights(
+    W_mean: np.ndarray,
+    W_log_std: np.ndarray,
+    rng: np.random.Generator,
+) -> np.ndarray:
+    eps = rng.normal(loc=0.0, scale=1.0, size=W_mean.shape)
+    return W_mean + np.exp(np.clip(W_log_std, -6.0, 0.5)) * eps
+
+
+def _predict_bayesian_gnn(
+    X: np.ndarray,
+    W_mean: np.ndarray,
+    W_log_std: np.ndarray,
+    W_var_mean: np.ndarray,
+    W_var_log_std: np.ndarray,
+    means: np.ndarray,
+    stds: np.ndarray,
+    n_samples: int = 40,
+    seed: int = 123,
+) -> dict[str, np.ndarray]:
+    rng = np.random.default_rng(seed)
+    mu_samples = []
+    aleatoric_var_samples = []
+
+    for _ in range(max(5, n_samples)):
+        w_s = _sample_bayesian_weights(W_mean, W_log_std, rng)
+        wv_s = _sample_bayesian_weights(W_var_mean, W_var_log_std, rng)
+        mu_norm = X @ w_s
+        log_var_norm = np.clip(X @ wv_s, -4.0, 3.0)
+        mu_raw = mu_norm * stds + means
+        var_raw = np.exp(log_var_norm) * (stds ** 2)
+        mu_samples.append(mu_raw)
+        aleatoric_var_samples.append(var_raw)
+
+    mu_arr = np.stack(mu_samples, axis=0)
+    ale_var_arr = np.stack(aleatoric_var_samples, axis=0)
+
+    mean_pred = np.mean(mu_arr, axis=0)
+    epistemic_var = np.var(mu_arr, axis=0)
+    aleatoric_var = np.mean(ale_var_arr, axis=0)
+    total_var = epistemic_var + aleatoric_var
+
+    return {
+        "mean": mean_pred,
+        "epistemic_std": np.sqrt(np.maximum(epistemic_var, 1e-12)),
+        "aleatoric_std": np.sqrt(np.maximum(aleatoric_var, 1e-12)),
+        "total_std": np.sqrt(np.maximum(total_var, 1e-12)),
+    }
+
+
 def train_gnn_and_explain(
     df: pd.DataFrame,
     node_specs: list[dict[str, Any]],
     edges: list[tuple[str, str, str]],
     seq_len: int = 4,
     epochs: int = 120,
-) -> tuple[dict[str, Any], pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    mc_samples: int = 40,
+    epoch_cb: Callable[[int, int, pd.DataFrame], None] | None = None,
+) -> tuple[
+    dict[str, Any],
+    pd.DataFrame,
+    pd.DataFrame,
+    pd.DataFrame,
+    pd.DataFrame,
+    pd.DataFrame,
+    pd.DataFrame,
+]:
     node_ids = [n["id"] for n in node_specs if n["id"] in df.columns]
     if len(node_ids) < 2:
         node_ids = list(df.columns)
@@ -1953,10 +2015,85 @@ def train_gnn_and_explain(
 
     reg = 1e-2
     eye_mat = np.eye(X_train.shape[1], dtype=float) * reg
-    W = np.linalg.solve(X_train.T @ X_train + eye_mat, X_train.T @ Y_train)
+    W_mean = np.linalg.solve(X_train.T @ X_train + eye_mat, X_train.T @ Y_train)
 
-    preds_test_norm = X_test @ W
-    preds_test = preds_test_norm * stds + means
+    rng = np.random.default_rng(42)
+    W_log_std = np.full_like(W_mean, -2.2)
+    W_var_mean = np.zeros_like(W_mean)
+    W_var_log_std = np.full_like(W_mean, -2.5)
+
+    lr = 0.015
+    kl_weight = 1e-3 / max(1, len(X_train))
+    history_rows: list[dict[str, Any]] = []
+    n_epochs = max(10, int(epochs))
+
+    for ep in range(1, n_epochs + 1):
+        grad_W_mean = np.zeros_like(W_mean)
+        grad_W_log_std = np.zeros_like(W_log_std)
+        grad_Wv_mean = np.zeros_like(W_var_mean)
+        grad_Wv_log_std = np.zeros_like(W_var_log_std)
+
+        n_draws = 4
+        for _ in range(n_draws):
+            eps_w = rng.normal(size=W_mean.shape)
+            std_w = np.exp(np.clip(W_log_std, -6.0, 0.5))
+            w_sample = W_mean + std_w * eps_w
+
+            eps_wv = rng.normal(size=W_var_mean.shape)
+            std_wv = np.exp(np.clip(W_var_log_std, -6.0, 0.5))
+            wv_sample = W_var_mean + std_wv * eps_wv
+
+            mu_pred = X_train @ w_sample
+            log_var = np.clip(X_train @ wv_sample, -4.0, 3.0)
+            inv_var = np.exp(-log_var)
+            sq_err = (Y_train - mu_pred) ** 2
+
+            d_mu = -inv_var * (Y_train - mu_pred) / max(1, len(X_train))
+            d_log_var = 0.5 * (1.0 - inv_var * sq_err) / max(1, len(X_train))
+
+            grad_w = X_train.T @ d_mu + reg * w_sample
+            grad_wv = X_train.T @ d_log_var + reg * wv_sample
+
+            grad_W_mean += grad_w / n_draws
+            grad_W_log_std += (grad_w * eps_w * std_w + kl_weight * (std_w ** 2 - 1.0)) / n_draws
+            grad_Wv_mean += grad_wv / n_draws
+            grad_Wv_log_std += (grad_wv * eps_wv * std_wv + kl_weight * (std_wv ** 2 - 1.0)) / n_draws
+
+        W_mean -= lr * np.clip(grad_W_mean, -5.0, 5.0)
+        W_log_std = np.clip(W_log_std - lr * np.clip(grad_W_log_std, -5.0, 5.0), -6.0, 0.2)
+        W_var_mean -= lr * np.clip(grad_Wv_mean, -5.0, 5.0)
+        W_var_log_std = np.clip(W_var_log_std - lr * np.clip(grad_Wv_log_std, -5.0, 5.0), -6.0, 0.2)
+
+        if ep == 1 or ep % max(1, n_epochs // 25) == 0 or ep == n_epochs:
+            tr_out = _predict_bayesian_gnn(
+                X_train, W_mean, W_log_std, W_var_mean, W_var_log_std, means, stds, n_samples=12, seed=100 + ep
+            )
+            va_out = _predict_bayesian_gnn(
+                X_test, W_mean, W_log_std, W_var_mean, W_var_log_std, means, stds, n_samples=12, seed=200 + ep
+            )
+            actual_tr = Y_train * stds + means
+            actual_va = Y_test * stds + means
+            tr_rmse = float(np.sqrt(np.mean((tr_out["mean"] - actual_tr) ** 2)))
+            va_rmse = float(np.sqrt(np.mean((va_out["mean"] - actual_va) ** 2)))
+            ep_std_mean = float(np.mean(va_out["epistemic_std"]))
+            al_std_mean = float(np.mean(va_out["aleatoric_std"]))
+            history_rows.append({
+                "Epoch": ep,
+                "Train RMSE": round(tr_rmse, 4),
+                "Test RMSE": round(va_rmse, 4),
+                "Epistemic Std": round(ep_std_mean, 4),
+                "Aleatoric Std": round(al_std_mean, 4),
+            })
+            if epoch_cb is not None:
+                epoch_cb(ep, n_epochs, pd.DataFrame(history_rows))
+
+    epoch_history_df = pd.DataFrame(history_rows)
+
+    test_bayes = _predict_bayesian_gnn(
+        X_test, W_mean, W_log_std, W_var_mean, W_var_log_std, means, stds, n_samples=mc_samples, seed=999
+    )
+    preds_test = test_bayes["mean"]
+    preds_test_norm = (preds_test - means) / stds
     actual_test = Y_test * stds + means
 
     rmse = float(np.sqrt(np.mean((preds_test - actual_test) ** 2)))
@@ -1974,6 +2111,31 @@ def train_gnn_and_explain(
     mean_abs_actual = float(np.mean(np.abs(actual_test)))
     nmae_pct = float((mae / mean_abs_actual) * 100.0) if mean_abs_actual > 1e-8 else 0.0
 
+    epistemic_std_overall = float(np.mean(test_bayes["epistemic_std"]))
+    aleatoric_std_overall = float(np.mean(test_bayes["aleatoric_std"]))
+    total_std_overall = float(np.mean(test_bayes["total_std"]))
+
+    id_to_label = {n["id"]: n["label"] for n in node_specs}
+    id_to_role = {n["id"]: str(n.get("role") or "") for n in node_specs}
+
+    uncertainty_rows: list[dict[str, Any]] = []
+    for j, nid in enumerate(node_ids):
+        lbl = id_to_label.get(nid, nid)
+        ep_s = float(np.mean(test_bayes["epistemic_std"][:, j]))
+        al_s = float(np.mean(test_bayes["aleatoric_std"][:, j]))
+        tot_s = float(np.sqrt(ep_s ** 2 + al_s ** 2))
+        tot_sq = max(ep_s ** 2 + al_s ** 2, 1e-12)
+        ep_share = (ep_s ** 2 / tot_sq) * 100.0
+        uncertainty_rows.append({
+            "Variable": lbl,
+            "Role": id_to_role.get(nid, ""),
+            "Epistemic Std (Model / Scarce Data)": round(ep_s, 4),
+            "Aleatoric Std (Data Noise)": round(al_s, 4),
+            "Total Std": round(tot_s, 4),
+            "Epistemic Share of Variance (%)": round(ep_share, 1),
+        })
+    uncertainty_df = pd.DataFrame(uncertainty_rows)
+
     outcome_indices = [
         i for i, nid in enumerate(node_ids)
         if next((s.get("role") == "Outcome" for s in node_specs if s["id"] == nid), False)
@@ -1982,15 +2144,14 @@ def train_gnn_and_explain(
 
     base_pred_target = preds_test_norm[:, target_cols]
     attributions: dict[str, float] = {}
-    id_to_label = {n["id"]: n["label"] for n in node_specs}
 
     for node_idx, nid in enumerate(node_ids):
         X_perm = X_test.copy()
         col_slice = slice(node_idx * feat_per_node, (node_idx + 1) * feat_per_node)
-        rng = np.random.default_rng(42 + node_idx)
-        perm_order = rng.permutation(len(X_perm))
+        rng_p = np.random.default_rng(42 + node_idx)
+        perm_order = rng_p.permutation(len(X_perm))
         X_perm[:, col_slice] = X_perm[perm_order, col_slice]
-        perm_pred_target = (X_perm @ W)[:, target_cols]
+        perm_pred_target = (X_perm @ W_mean)[:, target_cols]
         score = float(np.mean(np.abs(base_pred_target - perm_pred_target)))
         attributions[id_to_label.get(nid, nid)] = round(score, 6)
 
@@ -2010,7 +2171,7 @@ def train_gnn_and_explain(
             norm_mat, node_ids, edges, usable_lag, edge_mask=ablated_mask
         )
         X_abl_test = X_abl[split_idx:] if len(X_abl) > split_idx else X_abl
-        abl_pred_target = (X_abl_test @ W)[:, target_cols]
+        abl_pred_target = (X_abl_test @ W_mean)[:, target_cols]
         delta = float(np.mean(np.abs(base_pred_target - abl_pred_target)))
         edge_rows.append({
             "Edge": f"{u} -> {v}",
@@ -2037,7 +2198,7 @@ def train_gnn_and_explain(
         node_ids=node_ids,
         node_specs=node_specs,
         edges=edges,
-        W=W,
+        W=W_mean,
         X_test=X_test,
         usable_lag=usable_lag,
         shap_df=shap_df,
@@ -2051,13 +2212,25 @@ def train_gnn_and_explain(
         "test_mae": round(mae, 4),
         "test_mape_pct": round(mape_pct, 2),
         "test_nmae_pct": round(nmae_pct, 2),
+        "epistemic_std": round(epistemic_std_overall, 4),
+        "aleatoric_std": round(aleatoric_std_overall, 4),
+        "total_uncertainty_std": round(total_std_overall, 4),
         "aligned_samples": int(len(clean_df)),
-        "epochs": epochs,
+        "epochs": n_epochs,
+        "mc_samples": int(mc_samples),
         "seq_len": usable_lag,
         "train_samples": int(len(X_train)),
         "test_samples": int(len(X_test)),
     }
-    return metrics, shap_df, edge_xai_df, marginal_effects_df, sensitivity_df
+    return (
+        metrics,
+        shap_df,
+        edge_xai_df,
+        marginal_effects_df,
+        sensitivity_df,
+        epoch_history_df,
+        uncertainty_df,
+    )
 
 
 def compute_shap_and_graph_explainer(
@@ -2066,9 +2239,34 @@ def compute_shap_and_graph_explainer(
     edges: list[tuple[str, str, str]],
     seq_len: int = 4,
     epochs: int = 120,
-) -> tuple[dict[str, Any], pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    metrics, shap_df, edge_xai_df, marginal_effects_df, sensitivity_df = train_gnn_and_explain(
-        df, node_specs, edges, seq_len=seq_len, epochs=epochs
+    mc_samples: int = 40,
+    epoch_cb: Callable[[int, int, pd.DataFrame], None] | None = None,
+) -> tuple[
+    dict[str, Any],
+    pd.DataFrame,
+    pd.DataFrame,
+    pd.DataFrame,
+    pd.DataFrame,
+    pd.DataFrame,
+    pd.DataFrame,
+    pd.DataFrame,
+]:
+    (
+        metrics,
+        shap_df,
+        edge_xai_df,
+        marginal_effects_df,
+        sensitivity_df,
+        epoch_history_df,
+        uncertainty_df,
+    ) = train_gnn_and_explain(
+        df,
+        node_specs,
+        edges,
+        seq_len=seq_len,
+        epochs=epochs,
+        mc_samples=mc_samples,
+        epoch_cb=epoch_cb,
     )
 
     id_to_label = {n["id"]: n["label"] for n in node_specs}
@@ -2090,9 +2288,18 @@ def compute_shap_and_graph_explainer(
         })
     graph_explainer_df = pd.DataFrame(graph_exp_rows)
     metrics["xai_method"] = (
-        "SHAP / Permutation Attribution + Graph Explainer Edge Sensitivity + Marginal Effects"
+        "Bayesian Temporal GNN + SHAP / Permutation Attribution + Graph Explainer + Marginal Effects"
     )
-    return metrics, shap_df, graph_explainer_df, edge_xai_df, marginal_effects_df, sensitivity_df
+    return (
+        metrics,
+        shap_df,
+        graph_explainer_df,
+        edge_xai_df,
+        marginal_effects_df,
+        sensitivity_df,
+        epoch_history_df,
+        uncertainty_df,
+    )
 
 
 def _format_data_foundation_details(
@@ -2186,6 +2393,8 @@ def translate_xai_to_simple_language(
     avail_vars = ", ".join(scope_summary.get("available_attributes", [])) or "None"
     mape_pct = metrics.get("test_mape_pct", "—")
     nmae_pct = metrics.get("test_nmae_pct", "—")
+    ep_std = metrics.get("epistemic_std", "—")
+    al_std = metrics.get("aleatoric_std", "—")
     data_foundation = _format_data_foundation_details(provenance_df, scope_summary, metrics, data_note)
 
     simple_text = (
@@ -2200,7 +2409,9 @@ def translate_xai_to_simple_language(
         f"- **How Close Predictions Were (Error & Percent Measure):** Average absolute error was **{metrics.get('test_mae')}** "
         f"(MAE — average size of prediction misses), root-mean-squared error was **{metrics.get('test_rmse')}** "
         f"(RMSE — penalizes larger misses more), and relative error was **{mape_pct}%** MAPE "
-        f"(Mean Absolute Percentage Error — average percentage miss relative to actual values; normalized MAE is **{nmae_pct}%** of average magnitude).\n\n"
+        f"(Mean Absolute Percentage Error — average percentage miss relative to actual values; normalized MAE is **{nmae_pct}%** of average magnitude).\n"
+        f"- **Bayesian Uncertainty (Scarce Data vs. Noise):** Epistemic uncertainty (model uncertainty from limited/scarce samples) "
+        f"is **{ep_std}** std, and aleatoric uncertainty (inherent data noise/variability) is **{al_std}** std.\n\n"
         f"### About the Data Behind These Results\n"
         f"{data_foundation}"
     )
@@ -2212,7 +2423,8 @@ def translate_xai_to_simple_language(
     prompt = (
         "You are explaining data analysis results to an everyday reader with no statistics or machine learning background. "
         "Write a clear, warm, well-structured summary in plain language with two short sections: "
-        "(1) What the Model Found (SHAP, Graph Explainer, marginal effects, and prediction accuracy including MAE, RMSE, and percentage error) "
+        "(1) What the Model Found (SHAP, Graph Explainer, marginal effects, prediction accuracy including MAE, RMSE, and percentage error, "
+        "and Bayesian epistemic vs. aleatoric uncertainty) "
         "and (2) Where the Data Comes From & Sample Details (sources, region, sample count, date span, and caveats). "
         "Do not invent numbers—only use the figures provided below. Explain technical terms briefly in parentheses when used, "
         "and remind the reader gently that patterns in historical data do not by themselves prove direct cause and effect.\n\n"
@@ -2224,6 +2436,7 @@ def translate_xai_to_simple_language(
         f"Top Successor Marginal Effect: {top_me_summary}\n"
         f"Test MAE: {metrics.get('test_mae')} | Test RMSE: {metrics.get('test_rmse')} | "
         f"Test MAPE (%): {mape_pct}% | Normalized MAE (% of mean): {nmae_pct}%\n"
+        f"Epistemic Std (scarce-data model uncertainty): {ep_std} | Aleatoric Std (data noise): {al_std}\n"
         f"Dataset & Provenance Details:\n{data_foundation}\n"
         f"Data Note: {data_note}"
     )
@@ -2236,7 +2449,10 @@ def translate_xai_to_simple_language(
 def run_gnn_xai_and_translation(
     avail_report: ProxyAvailabilityReport,
     confirmed: bool = True,
+    epochs: int = 120,
+    mc_samples: int = 40,
     progress_cb: Callable[[int, str], None] | None = None,
+    epoch_cb: Callable[[int, int, pd.DataFrame], None] | None = None,
 ) -> WorkflowResult | None:
     if not confirmed:
         return None
@@ -2245,7 +2461,7 @@ def run_gnn_xai_and_translation(
     edges = avail_report.available_dag_edges
     if len(specs) < 2:
         raise ValueError(
-            "At least 2 variables with available data are needed to train the Temporal GNN on the Available-Data DAG."
+            "At least 2 variables with available data are needed to train the Bayesian Temporal GNN on the Available-Data DAG."
         )
 
     def log(step_num: int, msg: str) -> None:
@@ -2267,7 +2483,7 @@ def run_gnn_xai_and_translation(
         specs, graph_name="AvailableDataDAG", include_status_tag=True
     )
 
-    log(7, "Step 7/9 — Training Temporal GNN on the Available-Data DAG...")
+    log(7, f"Step 7/9 — Training Bayesian Temporal GNN across {epochs} epochs (epistemic & aleatoric uncertainty)...")
     log(8, "Step 8/9 — Computing SHAP, Graph Explainer & Successor Marginal Effects (XAI)...")
     (
         metrics,
@@ -2276,9 +2492,18 @@ def run_gnn_xai_and_translation(
         edge_xai_df,
         marginal_effects_df,
         sensitivity_df,
-    ) = compute_shap_and_graph_explainer(sub_ts, specs, edges)
+        epoch_history_df,
+        uncertainty_df,
+    ) = compute_shap_and_graph_explainer(
+        sub_ts,
+        specs,
+        edges,
+        epochs=epochs,
+        mc_samples=mc_samples,
+        epoch_cb=epoch_cb,
+    )
 
-    log(9, "Step 9/9 — Translating XAI results into simple everyday language...")
+    log(9, "Step 9/9 — Translating XAI & Bayesian uncertainty into simple everyday language...")
     simple_summary, llm_trans_used = translate_xai_to_simple_language(
         avail_report.question,
         avail_report.claim,
@@ -2304,6 +2529,8 @@ def run_gnn_xai_and_translation(
         timeseries=sub_ts,
         provenance_df=avail_report.provenance_df,
         diagnostics_df=diagnostics_df,
+        epoch_history_df=epoch_history_df,
+        uncertainty_df=uncertainty_df,
         dot_graph=dot_graph,
         step_graph_dot=build_pipeline_stepper_dot(active_step=9),
         graph_edges=edges,
