@@ -258,6 +258,7 @@ def _invoke_groq_chat(
     api_key: str,
     json_mode: bool,
     max_tokens: int,
+    force_json_schema: bool = True,
 ) -> tuple[str | None, str | None]:
     payload: dict[str, Any] = {
         "model": model_name,
@@ -265,7 +266,7 @@ def _invoke_groq_chat(
         "max_tokens": max_tokens,
         "temperature": 0.2,
     }
-    if json_mode:
+    if json_mode and force_json_schema:
         payload["response_format"] = {"type": "json_object"}
 
     resp = requests.post(
@@ -293,16 +294,31 @@ def _invoke_groq_chat(
 def _call_groq_json(
     prompt: str,
     model: str | None = None,
-    max_output_tokens: int = 1024,
+    max_output_tokens: int = 1536,
 ) -> tuple[dict[str, Any] | None, str | None]:
     api_key = _get_groq_api_key()
     if not api_key:
         return None, "No GROQ_API_KEY found in Streamlit secrets or environment."
     model_name = (model or "").strip() or _get_groq_model()
+    tokens = max(512, int(max_output_tokens))
     try:
         raw, err = _invoke_groq_chat(
-            prompt, model_name, api_key, json_mode=True, max_tokens=max_output_tokens
+            prompt,
+            model_name,
+            api_key,
+            json_mode=True,
+            max_tokens=tokens,
+            force_json_schema=True,
         )
+        if err and "json_validate_failed" in err:
+            raw, err = _invoke_groq_chat(
+                prompt,
+                model_name,
+                api_key,
+                json_mode=True,
+                max_tokens=tokens,
+                force_json_schema=False,
+            )
         if err or not raw:
             return None, err or f"Groq JSON failed for '{model_name}'."
         return _parse_json_payload(raw, f"groq:{model_name}")
@@ -633,7 +649,7 @@ _BANNED_STANDALONE_LABELS = {
 
 
 def _clean_noun_phrase(raw_val: Any, fallback_phrase: str) -> str:
-    cleaned = re.sub(r"\s+", " ", str(raw_val or "")).strip(" \t\r\n\"\x27.,?!")
+    cleaned = re.sub(r"\s+", " ", str(raw_val or "")).strip(" \t\r\n\"'.,?!")
     if not cleaned or cleaned.lower() in _BANNED_STANDALONE_LABELS:
         return fallback_phrase
     return cleaned
@@ -820,23 +836,23 @@ def parse_claim(question: str) -> tuple[dict[str, Any], bool]:
 
 Rules:
 1. NEVER return a bare quantifier, comparative, or truncated word (NEVER return "more", "higher", "lower", "less", "family", "incomes", "increase", "decrease").
-2. Keep full substantive noun phrases. For example, for "does more family members lead to higher incomes?", use:
-   - "influencing_variable": "Number of Family Members" (or "Household Size")
-   - "depending_variable": "Household Income" (or "Income Level")
+2. Keep full substantive noun phrases.
 3. Return "region" as an ISO-3 code if a specific country/region is mentioned (e.g., "DEU", "USA"), otherwise "WLD".
 4. Return "horizon" as "Monthly", "Quarterly", or "Annual" (default "Annual").
 5. Return "search_terms" as 3 to 6 concise noun phrases for dataset lookup.
 
 Question: {question}
 
-Respond strictly as JSON with keys:
-- "influencing_variable": string
-- "depending_variable": string
-- "region": string
-- "horizon": string
-- "search_terms": list of strings
+Respond strictly with valid JSON matching this structure:
+{{
+  "influencing_variable": "Urbanization Rate",
+  "depending_variable": "Fertility Rate",
+  "region": "WLD",
+  "horizon": "Annual",
+  "search_terms": ["urbanization", "fertility rate", "birth rate"]
+}}
 """
-    data, ok = _call_llm_json(prompt, max_output_tokens=1024)
+    data, ok = _call_llm_json(prompt, max_output_tokens=1536)
     if ok and isinstance(data, dict):
         inf_var = _clean_noun_phrase(
             data.get("influencing_variable") or data.get("treatment"),
