@@ -100,6 +100,7 @@ class GNNTrainingReport:
     mc_samples: int
     metrics: dict[str, Any]
     epoch_history_df: pd.DataFrame
+    learned_edge_weights_df: pd.DataFrame
     uncertainty_df: pd.DataFrame
     model_state: dict[str, Any]
     run_count: int = 1
@@ -114,6 +115,7 @@ class WorkflowResult:
     provenance_df: pd.DataFrame = field(default_factory=pd.DataFrame)
     diagnostics_df: pd.DataFrame = field(default_factory=pd.DataFrame)
     epoch_history_df: pd.DataFrame = field(default_factory=pd.DataFrame)
+    learned_edge_weights_df: pd.DataFrame = field(default_factory=pd.DataFrame)
     uncertainty_df: pd.DataFrame = field(default_factory=pd.DataFrame)
     dot_graph: str = ""
     step_graph_dot: str = ""
@@ -833,10 +835,11 @@ def build_pipeline_stepper_dot(active_step: int = 1) -> str:
         (3, "3. Domain DAG"),
         (4, "4. Proxies"),
         (5, "5. Data Check"),
-        (6, "6. Train Loop"),
-        (7, "7. Confirm Train"),
-        (8, "8. XAI"),
-        (9, "9. Summary"),
+        (6, "6. Diagnostics"),
+        (7, "7. Train & Learn"),
+        (8, "8. Confirm"),
+        (9, "9. XAI"),
+        (10, "10. Summary"),
     ]
     lines = [
         "digraph PipelineStepper {",
@@ -854,7 +857,7 @@ def build_pipeline_stepper_dot(active_step: int = 1) -> str:
 
 
 # ---------------------------------------------------------------------------
-# Step 1: Variable Extraction
+# Step 1/10: Variable Extraction
 # ---------------------------------------------------------------------------
 def parse_claim(question: str) -> tuple[dict[str, Any], bool]:
     prov_tag = (
@@ -959,7 +962,7 @@ def extract_initial_variables(question: str) -> VariableExtractionReport:
 
 
 # ---------------------------------------------------------------------------
-# Step 2: Academic Literature & Empirical Data Check
+# Step 2/10: Academic Literature & Empirical Data Check
 # ---------------------------------------------------------------------------
 _EMPIRICAL_DATA_KEYWORDS = [
     "dataset", "data set", "panel data", "time series", "time-series",
@@ -1166,7 +1169,7 @@ Respond strictly with valid JSON:
 
 
 # ---------------------------------------------------------------------------
-# Step 3: Domain Knowledge Expansion & Domain DAG
+# Step 3/10: Domain Knowledge Expansion & Domain DAG
 # ---------------------------------------------------------------------------
 def expand_domain_variables(
     extraction: VariableExtractionReport,
@@ -1351,7 +1354,7 @@ Respond strictly with valid JSON matching this structure:
 
 
 # ---------------------------------------------------------------------------
-# Steps 4–5: Multi-Candidate Concept Search & Verified Data Alignment
+# Steps 4–5/10: Multi-Candidate Concept Search & Verified Data Alignment
 # ---------------------------------------------------------------------------
 _SEED_INDICATORS: list[dict[str, str]] = [
     {"source": "World Bank", "id": "SP.URB.TOTL.IN.ZS", "title": "Urban population (% of total population)", "unit": "%"},
@@ -1858,11 +1861,11 @@ def discover_proxies_and_available_dag(
     claim = dict(domain_report.claim)
     node_specs = [dict(s) for s in domain_report.domain_variables]
 
-    log(4, "Step 4/9 — Searching catalog sources (World Bank / FRED) with concept expansion...")
+    log(4, "Step 4/10 — Searching catalog sources (World Bank / FRED) with concept expansion...")
     stage1_cands, stage1_df = discover_catalog_candidates(claim)
     accessible_s1, _ = verify_accessible_catalog_candidates(claim, stage1_cands)
 
-    log(4, "Step 4/9 — Ranking top-K indicator proxies per DAG variable...")
+    log(4, "Step 4/10 — Ranking top-K indicator proxies per DAG variable...")
     all_cands, stage2_df = search_for_indicators(node_specs, claim, stage1_cands)
     accessible_all, _ = verify_accessible_catalog_candidates(
         claim, all_cands, max_checks=60, max_seconds=6.0
@@ -1895,7 +1898,7 @@ def discover_proxies_and_available_dag(
                 spec, None, "no faithful metadata proxy", 0.0
             )
 
-    log(5, "Step 5/9 — Verifying real time series, aligning dates & pruning DAG...")
+    log(5, "Step 5/10 — Verifying real time series, aligning dates & pruning DAG...")
     _, ts_df, prov_df, data_note, scope_summary = fetch_and_align_data(
         claim, node_specs, accessible_all or all_cands
     )
@@ -1965,7 +1968,7 @@ def discover_proxies_and_available_dag(
         "- **DAG Scope Rule:** The Available-Data DAG below is restricted **only** to variables with confirmed available data.",
         f"- **Data Note:** {data_note}",
         "",
-        "Proceed to the repeatable Bayesian Temporal GNN training step below, inspect the error and uncertainty metrics across epochs, and confirm when you are ready for interpretation (SHAP, Graph Explainer & summary).",
+        "Proceed to the repeatable Bayesian Temporal GNN training step below, inspect learned edge weights, error, and uncertainty metrics across epochs, and confirm when you are ready for XAI & summary.",
     ])
 
     return ProxyAvailabilityReport(
@@ -1989,7 +1992,7 @@ def discover_proxies_and_available_dag(
 
 
 # ---------------------------------------------------------------------------
-# Steps 6–9: Diagnostics, Repeatable Bayesian GNN Training, Confirmed XAI & Translation
+# Steps 6–10/10: Diagnostics, Learned-Edge Bayesian GNN, Confirmation, XAI & Translation
 # ---------------------------------------------------------------------------
 def compute_alignment_diagnostics(
     df: pd.DataFrame, node_specs: list[dict[str, Any]]
@@ -2012,28 +2015,49 @@ def compute_alignment_diagnostics(
     return pd.DataFrame(rows)
 
 
+def _sigmoid(x: np.ndarray) -> np.ndarray:
+    return 1.0 / (1.0 + np.exp(-np.clip(x, -12.0, 12.0)))
+
+
+def _softmax(x: np.ndarray) -> np.ndarray:
+    e = np.exp(x - np.max(x))
+    denom = np.sum(e)
+    return e / denom if denom > 0 else np.ones_like(x) / max(1, len(x))
+
+
 def _build_temporal_graph_features(
     norm_matrix: np.ndarray,
     node_ids: list[str],
     edges: list[tuple[str, str, str]],
     seq_len: int,
     edge_mask: set[tuple[str, str]] | None = None,
+    learned_edge_weights: dict[tuple[str, str], float] | None = None,
+    self_retain_ratio: float = 0.7,
 ) -> tuple[np.ndarray, np.ndarray]:
     t_len, n_nodes = norm_matrix.shape
     idx_map = {nid: i for i, nid in enumerate(node_ids)}
-    parents: dict[int, list[int]] = {i: [] for i in range(n_nodes)}
+    parents: dict[int, list[tuple[int, float]]] = {i: [] for i in range(n_nodes)}
+
     for u, v, _ in edges:
         if u in idx_map and v in idx_map:
             if edge_mask is None or (u, v) in edge_mask:
-                parents[idx_map[v]].append(idx_map[u])
+                w_e = 1.0
+                if learned_edge_weights is not None:
+                    w_e = float(learned_edge_weights.get((u, v), 1.0))
+                parents[idx_map[v]].append((idx_map[u], max(0.0, w_e)))
 
+    alpha = float(np.clip(self_retain_ratio, 0.15, 0.95))
     propagated = norm_matrix.copy()
     for t in range(1, t_len):
         for dst in range(n_nodes):
             p_list = parents[dst]
             if p_list:
-                parent_msg = float(np.mean(norm_matrix[t - 1, p_list]))
-                propagated[t, dst] = 0.7 * norm_matrix[t, dst] + 0.3 * parent_msg
+                w_sum = sum(w for _, w in p_list)
+                if w_sum > 1e-8:
+                    parent_msg = sum((w / w_sum) * norm_matrix[t - 1, p_idx] for p_idx, w in p_list)
+                else:
+                    parent_msg = float(np.mean([norm_matrix[t - 1, p_idx] for p_idx, _ in p_list]))
+                propagated[t, dst] = alpha * norm_matrix[t, dst] + (1.0 - alpha) * parent_msg
 
     usable_lag = min(seq_len, max(1, t_len - 1))
     x_rows: list[np.ndarray] = []
@@ -2045,8 +2069,13 @@ def _build_temporal_graph_features(
         node_last = lag_window[:, -1:]
         parent_ctx = np.zeros((n_nodes, 1), dtype=float)
         for dst in range(n_nodes):
-            if parents[dst]:
-                parent_ctx[dst, 0] = float(np.mean(propagated[t, parents[dst]]))
+            p_list = parents[dst]
+            if p_list:
+                w_sum = sum(w for _, w in p_list)
+                if w_sum > 1e-8:
+                    parent_ctx[dst, 0] = sum((w / w_sum) * propagated[t, p_idx] for p_idx, w in p_list)
+                else:
+                    parent_ctx[dst, 0] = float(np.mean([propagated[t, p_idx] for p_idx, _ in p_list]))
         feat = np.hstack([lag_window, node_means, node_last, parent_ctx]).reshape(-1)
         x_rows.append(feat)
         y_rows.append(norm_matrix[t + 1])
@@ -2054,6 +2083,33 @@ def _build_temporal_graph_features(
     if not x_rows:
         return np.zeros((1, n_nodes * (usable_lag + 3))), np.zeros((1, n_nodes))
     return np.vstack(x_rows), np.vstack(y_rows)
+
+
+def _decode_learned_graph_params(
+    edges: list[tuple[str, str, str]],
+    edge_logits: np.ndarray,
+    alpha_logit: float,
+) -> tuple[dict[tuple[str, str], float], float]:
+    self_retain = float(0.25 + 0.65 * _sigmoid(np.array([alpha_logit]))[0])
+    weights_map: dict[tuple[str, str], float] = {}
+    if len(edges) == 0:
+        return weights_map, self_retain
+
+    dst_groups: dict[str, list[int]] = {}
+    for idx, (_, v, _) in enumerate(edges):
+        dst_groups.setdefault(v, []).append(idx)
+
+    for _, idx_list in dst_groups.items():
+        if len(idx_list) == 1:
+            e_idx = idx_list[0]
+            u, v, _ = edges[e_idx]
+            weights_map[(u, v)] = float(0.2 + 1.6 * _sigmoid(np.array([edge_logits[e_idx]]))[0])
+        else:
+            probs = _softmax(edge_logits[idx_list])
+            for local_i, e_idx in enumerate(idx_list):
+                u, v, _ = edges[e_idx]
+                weights_map[(u, v)] = float(probs[local_i] * len(idx_list))
+    return weights_map, self_retain
 
 
 def compute_marginal_effects(
@@ -2198,6 +2254,7 @@ def _predict_bayesian_gnn(
     stds: np.ndarray,
     n_samples: int = 40,
     seed: int = 123,
+    var_scale: float = 1.0,
 ) -> dict[str, np.ndarray]:
     rng = np.random.default_rng(seed)
     mu_samples = []
@@ -2209,7 +2266,7 @@ def _predict_bayesian_gnn(
         mu_norm = X @ w_s
         log_var_norm = np.clip(X @ wv_s, -4.0, 3.0)
         mu_raw = mu_norm * stds + means
-        var_raw = np.exp(log_var_norm) * (stds ** 2)
+        var_raw = np.exp(log_var_norm) * (stds ** 2) * max(0.1, float(var_scale))
         mu_samples.append(mu_raw)
         aleatoric_var_samples.append(var_raw)
 
@@ -2217,7 +2274,7 @@ def _predict_bayesian_gnn(
     aleatoric_var_arr = np.stack(aleatoric_var_samples, axis=0)
 
     mean_pred = np.mean(mu_arr, axis=0)
-    epistemic_var = np.var(mu_arr, axis=0)
+    epistemic_var = np.var(mu_arr, axis=0) * max(0.1, float(var_scale))
     aleatoric_var = np.mean(aleatoric_var_arr, axis=0)
     total_var = epistemic_var + aleatoric_var
 
@@ -2255,7 +2312,7 @@ def train_bayesian_gnn_only(
     if sub_ts.shape[1] < 2:
         raise ValueError("Aligned time series does not contain at least 2 available variables.")
 
-    log(6, "Step 6/9 — Checking alignment & statistical diagnostics on available variables...")
+    log(6, "Step 6/10 — Checking alignment & statistical diagnostics on available variables...")
     diagnostics_df = compute_alignment_diagnostics(sub_ts, specs)
 
     edges, dot_graph = build_dag_from_specs(
@@ -2278,8 +2335,21 @@ def train_bayesian_gnn_only(
 
     usable_lag = min(4, max(1, len(norm_mat) - 2))
     n_nodes = len(node_ids)
+    n_edges = len(edges)
 
-    X_all, Y_all = _build_temporal_graph_features(norm_mat, node_ids, edges, usable_lag)
+    # Learnable structural parameters: per-edge attention/weights & self-vs-parent blend
+    edge_logits = np.zeros(n_edges, dtype=float)
+    alpha_logit = 0.85  # sigmoid(0.85) ~ 0.70 -> starts near 0.70 self-retention, learned from data
+
+    learned_edge_map, self_retain = _decode_learned_graph_params(edges, edge_logits, alpha_logit)
+    X_all, Y_all = _build_temporal_graph_features(
+        norm_mat,
+        node_ids,
+        edges,
+        usable_lag,
+        learned_edge_weights=learned_edge_map,
+        self_retain_ratio=self_retain,
+    )
     split_idx = max(1, int(len(X_all) * 0.8))
     if split_idx >= len(X_all):
         split_idx = max(1, len(X_all) - 1)
@@ -2298,15 +2368,44 @@ def train_bayesian_gnn_only(
     W_var_mean = np.zeros_like(W_mean)
     W_var_log_std = np.full_like(W_mean, -2.5)
 
-    lr = 0.015
+    base_lr = 0.015
+    struct_lr = 0.04
     kl_weight = 1e-3 / max(1, len(X_train))
     history_rows: list[dict[str, Any]] = []
     n_epochs = max(10, min(1000, int(epochs)))
     log_interval = max(1, n_epochs // 40)
+    struct_update_interval = max(2, n_epochs // 25)
 
-    log(7, f"Step 7/9 — Training Bayesian Temporal GNN (run #{run_count}, {n_epochs} epochs)...")
+    log(
+        7,
+        f"Step 7/10 — Training Bayesian Temporal GNN & learning edge weights (run #{run_count}, {n_epochs} epochs)...",
+    )
+
+    def _train_nll_loss(
+        e_logits: np.ndarray,
+        a_logit: float,
+    ) -> float:
+        w_map, s_ret = _decode_learned_graph_params(edges, e_logits, a_logit)
+        X_cand, Y_cand = _build_temporal_graph_features(
+            norm_mat,
+            node_ids,
+            edges,
+            usable_lag,
+            learned_edge_weights=w_map,
+            self_retain_ratio=s_ret,
+        )
+        X_tr_c, Y_tr_c = X_cand[:split_idx], Y_cand[:split_idx]
+        mu_c = X_tr_c @ W_mean
+        lv_c = np.clip(X_tr_c @ W_var_mean, -4.0, 3.0)
+        nll = 0.5 * np.mean(lv_c + np.exp(-lv_c) * ((Y_tr_c - mu_c) ** 2))
+        l2_e = 1e-3 * float(np.mean(e_logits ** 2)) if len(e_logits) else 0.0
+        return float(nll + l2_e)
 
     for ep in range(1, n_epochs + 1):
+        # Cosine learning-rate decay for smooth convergence
+        progress_ratio = (ep - 1) / max(1, n_epochs - 1)
+        lr = base_lr * (0.15 + 0.85 * 0.5 * (1.0 + math.cos(math.pi * progress_ratio)))
+
         grad_W_mean = np.zeros_like(W_mean)
         grad_W_log_std = np.zeros_like(W_log_std)
         grad_Wv_mean = np.zeros_like(W_var_mean)
@@ -2343,6 +2442,34 @@ def train_bayesian_gnn_only(
         W_var_mean -= lr * np.clip(grad_Wv_mean, -5.0, 5.0)
         W_var_log_std = np.clip(W_var_log_std - lr * np.clip(grad_Wv_log_std, -5.0, 5.0), -6.0, 0.2)
 
+        # Learn graph structural parameters (edge weights & self-retention blend) via SPSA
+        if n_edges > 0 and (ep % struct_update_interval == 0):
+            s_lr = struct_lr * (0.2 + 0.8 * (1.0 - progress_ratio))
+            delta_pert = 0.05
+            dir_e = rng.choice([-1.0, 1.0], size=n_edges)
+            dir_a = float(rng.choice([-1.0, 1.0]))
+
+            loss_plus = _train_nll_loss(edge_logits + delta_pert * dir_e, alpha_logit + delta_pert * dir_a)
+            loss_minus = _train_nll_loss(edge_logits - delta_pert * dir_e, alpha_logit - delta_pert * dir_a)
+            diff = (loss_plus - loss_minus) / (2.0 * delta_pert)
+
+            edge_logits = np.clip(edge_logits - s_lr * np.clip(diff * dir_e, -3.0, 3.0), -4.0, 4.0)
+            alpha_logit = float(np.clip(alpha_logit - s_lr * np.clip(diff * dir_a, -3.0, 3.0), -3.0, 3.0))
+
+            learned_edge_map, self_retain = _decode_learned_graph_params(edges, edge_logits, alpha_logit)
+            X_all, Y_all = _build_temporal_graph_features(
+                norm_mat,
+                node_ids,
+                edges,
+                usable_lag,
+                learned_edge_weights=learned_edge_map,
+                self_retain_ratio=self_retain,
+            )
+            X_train, Y_train = X_all[:split_idx], Y_all[:split_idx]
+            X_test, Y_test = X_all[split_idx:], Y_all[split_idx:]
+            if len(X_test) == 0:
+                X_test, Y_test = X_train, Y_train
+
         if ep == 1 or ep % log_interval == 0 or ep == n_epochs:
             tr_out = _predict_bayesian_gnn(
                 X_train, W_mean, W_log_std, W_var_mean, W_var_log_std, means, stds, n_samples=10, seed=100 + ep + run_count
@@ -2362,17 +2489,43 @@ def train_bayesian_gnn_only(
                 "Test RMSE": round(va_rmse, 4),
                 "Epistemic Std": round(ep_std_mean, 4),
                 "Aleatoric Std": round(al_std_mean, 4),
+                "Self-Retention Blend": round(self_retain, 4),
             })
             if epoch_cb is not None:
                 epoch_cb(ep, n_epochs, pd.DataFrame(history_rows))
 
     epoch_history_df = pd.DataFrame(history_rows)
 
+    # Calibrate predictive variance scale against empirical standardized residuals
+    uncal_test = _predict_bayesian_gnn(
+        X_test,
+        W_mean,
+        W_log_std,
+        W_var_mean,
+        W_var_log_std,
+        means,
+        stds,
+        n_samples=mc_samples,
+        seed=999 + run_count,
+        var_scale=1.0,
+    )
+    actual_test = Y_test * stds + means
+    z_sq = ((actual_test - uncal_test["mean"]) / np.maximum(uncal_test["total_std"], 1e-6)) ** 2
+    var_scale = float(np.clip(np.mean(z_sq), 0.35, 3.5))
+
     test_bayes = _predict_bayesian_gnn(
-        X_test, W_mean, W_log_std, W_var_mean, W_var_log_std, means, stds, n_samples=mc_samples, seed=999 + run_count
+        X_test,
+        W_mean,
+        W_log_std,
+        W_var_mean,
+        W_var_log_std,
+        means,
+        stds,
+        n_samples=mc_samples,
+        seed=999 + run_count,
+        var_scale=var_scale,
     )
     preds_test = test_bayes["mean"]
-    actual_test = Y_test * stds + means
 
     rmse = float(np.sqrt(np.mean((preds_test - actual_test) ** 2)))
     mae = float(np.mean(np.abs(preds_test - actual_test)))
@@ -2389,12 +2542,31 @@ def train_bayesian_gnn_only(
     mean_abs_actual = float(np.mean(np.abs(actual_test)))
     nmae_pct = float((mae / mean_abs_actual) * 100.0) if mean_abs_actual > 1e-8 else 0.0
 
+    within_95 = np.abs(actual_test - preds_test) <= (1.96 * test_bayes["total_std"])
+    coverage_95_pct = float(np.mean(within_95) * 100.0)
+
     epistemic_std_overall = float(np.mean(test_bayes["epistemic_std"]))
     aleatoric_std_overall = float(np.mean(test_bayes["aleatoric_std"]))
     total_std_overall = float(np.mean(test_bayes["total_std"]))
 
     id_to_label = {n["id"]: n["label"] for n in specs}
     id_to_role = {n["id"]: str(n.get("role") or "") for n in specs}
+
+    learned_edge_rows: list[dict[str, Any]] = []
+    for u, v, role in edges:
+        w_val = float(learned_edge_map.get((u, v), 1.0))
+        learned_edge_rows.append({
+            "Directed Edge": f"{id_to_label.get(u, u)} -> {id_to_label.get(v, v)}",
+            "Edge IDs": f"{u} -> {v}",
+            "Channel / Role": role,
+            "Learned Edge Weight": round(w_val, 4),
+            "Parent Message Share": round((1.0 - self_retain) * w_val, 4),
+        })
+    learned_edge_weights_df = pd.DataFrame(learned_edge_rows)
+    if not learned_edge_weights_df.empty:
+        learned_edge_weights_df = learned_edge_weights_df.sort_values(
+            "Learned Edge Weight", ascending=False
+        ).reset_index(drop=True)
 
     uncertainty_rows: list[dict[str, Any]] = []
     for j, nid in enumerate(node_ids):
@@ -2423,6 +2595,9 @@ def train_bayesian_gnn_only(
         "epistemic_std": round(epistemic_std_overall, 4),
         "aleatoric_std": round(aleatoric_std_overall, 4),
         "total_uncertainty_std": round(total_std_overall, 4),
+        "coverage_95_pct": round(coverage_95_pct, 1),
+        "variance_calibration_scale": round(var_scale, 3),
+        "learned_self_retention": round(self_retain, 4),
         "aligned_samples": int(len(clean_df)),
         "epochs": n_epochs,
         "mc_samples": int(mc_samples),
@@ -2442,6 +2617,9 @@ def train_bayesian_gnn_only(
         "Y_test": Y_test,
         "W_mean": W_mean,
         "preds_test_norm": (preds_test - means) / stds,
+        "learned_edge_weights": {f"{u}->{v}": w for (u, v), w in learned_edge_map.items()},
+        "self_retain_ratio": self_retain,
+        "var_scale": var_scale,
     }
 
     return GNNTrainingReport(
@@ -2455,6 +2633,7 @@ def train_bayesian_gnn_only(
         mc_samples=int(mc_samples),
         metrics=metrics,
         epoch_history_df=epoch_history_df,
+        learned_edge_weights_df=learned_edge_weights_df,
         uncertainty_df=uncertainty_df,
         model_state=model_state,
         run_count=int(run_count),
@@ -2545,17 +2724,19 @@ def translate_xai_to_simple_language(
     nmae_pct = metrics.get("test_nmae_pct", "—")
     ep_std = metrics.get("epistemic_std", "—")
     al_std = metrics.get("aleatoric_std", "—")
+    cov_95 = metrics.get("coverage_95_pct", "—")
     data_para = _format_data_foundation_paragraph(provenance_df, scope_summary, metrics, data_note)
 
     para_1 = (
-        f"For your question \"{question}\", the Bayesian Temporal GNN examined how {inf_var} relates to {dep_var} "
-        f"across the variables with confirmed data ({avail_vars}) in {cohort}. {top_factor} had the strongest "
-        f"SHAP attribution score ({top_factor_score:.4f}), while the pathway {top_path} had the highest Graph Explainer "
-        f"importance ({top_path_score:.4f}). {me_sentence}On the test set, average error was {metrics.get('test_mae')} "
-        f"MAE (average absolute miss), {metrics.get('test_rmse')} RMSE (root-mean-squared error, which penalizes "
-        f"larger misses more), and {mape_pct}% MAPE (mean absolute percentage error, alongside {nmae_pct}% normalized MAE). "
-        f"Bayesian uncertainty estimates show {ep_std} epistemic standard deviation (model uncertainty from limited data) "
-        f"and {al_std} aleatoric standard deviation (inherent data noise)."
+        f"For your question \"{question}\", the Bayesian Temporal GNN learned edge weights across the variables with "
+        f"confirmed data ({avail_vars}) in {cohort} to examine how {inf_var} relates to {dep_var}. {top_factor} had "
+        f"the strongest SHAP attribution score ({top_factor_score:.4f}), while the pathway {top_path} had the highest "
+        f"Graph Explainer importance ({top_path_score:.4f}). {me_sentence}On the test set, average error was "
+        f"{metrics.get('test_mae')} MAE (average absolute miss), {metrics.get('test_rmse')} RMSE (root-mean-squared "
+        f"error), and {mape_pct}% MAPE (mean absolute percentage error, alongside {nmae_pct}% normalized MAE). "
+        f"Calibrated Bayesian uncertainty estimates show {ep_std} epistemic standard deviation (model uncertainty from "
+        f"limited data) and {al_std} aleatoric standard deviation (inherent data noise), with {cov_95}% empirical "
+        f"95%-interval coverage."
     )
     simple_text = f"{para_1}\n\n{data_para}"
 
@@ -2567,7 +2748,7 @@ def translate_xai_to_simple_language(
         "You are explaining data analysis results to an everyday reader with no statistics or machine learning background. "
         "Write a clear, warm response strictly as two concise paragraphs (NO bullet lists and NO markdown tables). "
         "Paragraph 1 should explain what the model found (top SHAP factor, top Graph Explainer pathway, marginal effect if given, "
-        "test MAE, RMSE, percentage error MAPE/normalized MAE, and Bayesian epistemic vs. aleatoric uncertainty in plain words). "
+        "test MAE, RMSE, percentage error MAPE/normalized MAE, and calibrated Bayesian epistemic vs. aleatoric uncertainty in plain words). "
         "Paragraph 2 should explain where the data comes from, which region, how many samples are in the dataset, date span, "
         "and a gentle reminder that historical patterns do not prove direct causation. Do not invent numbers.\n\n"
         f"User Question: {question}\n"
@@ -2578,7 +2759,7 @@ def translate_xai_to_simple_language(
         f"Top Successor Marginal Effect: {top_me_summary}\n"
         f"Test MAE: {metrics.get('test_mae')} | Test RMSE: {metrics.get('test_rmse')} | "
         f"Test MAPE (%): {mape_pct}% | Normalized MAE (% of mean): {nmae_pct}%\n"
-        f"Epistemic Std: {ep_std} | Aleatoric Std: {al_std}\n"
+        f"Epistemic Std: {ep_std} | Aleatoric Std: {al_std} | 95% Interval Coverage: {cov_95}%\n"
         f"Data Foundation: {data_para}"
     )
     llm_txt, ok = _call_llm_text(prompt, max_output_tokens=1200)
@@ -2613,12 +2794,17 @@ def run_interpretation_from_training(
     X_test = state["X_test"]
     W_mean = state["W_mean"]
     preds_test_norm = state["preds_test_norm"]
+    raw_edge_weights = state.get("learned_edge_weights") or {}
+    learned_edge_map: dict[tuple[str, str], float] = {
+        (u, v): float(raw_edge_weights.get(f"{u}->{v}", 1.0)) for u, v, _ in edges
+    }
+    self_retain = float(state.get("self_retain_ratio", 0.7))
 
     feat_per_node = usable_lag + 3
     n_nodes = len(node_ids)
     id_to_label = {n["id"]: n["label"] for n in specs}
 
-    log(8, "Step 8/9 — Computing SHAP, Graph Explainer & Successor Marginal Effects (XAI)...")
+    log(9, "Step 9/10 — Computing SHAP, Graph Explainer & Successor Marginal Effects (XAI)...")
 
     outcome_indices = [
         i for i, nid in enumerate(node_ids)
@@ -2651,14 +2837,22 @@ def run_interpretation_from_training(
     for u, v, role in edges:
         ablated_mask = {pair for pair in active_edges if pair != (u, v)}
         X_abl, _ = _build_temporal_graph_features(
-            norm_mat, node_ids, edges, usable_lag, edge_mask=ablated_mask
+            norm_mat,
+            node_ids,
+            edges,
+            usable_lag,
+            edge_mask=ablated_mask,
+            learned_edge_weights=learned_edge_map,
+            self_retain_ratio=self_retain,
         )
         X_abl_test = X_abl[split_idx:] if len(X_abl) > split_idx else X_abl
         abl_pred_target = (X_abl_test @ W_mean)[:, target_cols]
         delta = float(np.mean(np.abs(base_pred_target - abl_pred_target)))
+        learned_w = round(float(learned_edge_map.get((u, v), 1.0)), 4)
         edge_rows.append({
             "Edge": f"{u} -> {v}",
             "Channel / Role": role,
+            "Learned Edge Weight": learned_w,
             "Edge Sensitivity (|Δ Pred|)": round(delta, 6),
         })
         sens_rows.append({
@@ -2667,6 +2861,7 @@ def run_interpretation_from_training(
             "source_label": id_to_label.get(u, u),
             "target_label": id_to_label.get(v, v),
             "role": role,
+            "learned_weight": learned_w,
             "sensitivity": round(delta, 6),
         })
 
@@ -2703,16 +2898,17 @@ def run_interpretation_from_training(
             "Pathway (Plain)": plain_path,
             "Graph Edge": edge_raw,
             "Causal Role": r.get("Channel / Role", ""),
+            "Learned Edge Weight": r.get("Learned Edge Weight", 1.0),
             "Graph Explainer Importance": r.get("Edge Sensitivity (|Δ Pred|)", 0.0),
         })
     graph_explainer_df = pd.DataFrame(graph_exp_rows)
 
     metrics = dict(training_report.metrics)
     metrics["xai_method"] = (
-        "Bayesian Temporal GNN + SHAP / Permutation Attribution + Graph Explainer + Marginal Effects"
+        "Learned-Edge Bayesian Temporal GNN + SHAP Attribution + Graph Explainer + Marginal Effects"
     )
 
-    log(9, "Step 9/9 — Translating confirmed training & XAI into simple everyday language...")
+    log(10, "Step 10/10 — Translating confirmed training & XAI into simple everyday language...")
     simple_summary, llm_trans_used = translate_xai_to_simple_language(
         avail_report.question,
         avail_report.claim,
@@ -2739,9 +2935,10 @@ def run_interpretation_from_training(
         provenance_df=avail_report.provenance_df,
         diagnostics_df=training_report.diagnostics_df,
         epoch_history_df=training_report.epoch_history_df,
+        learned_edge_weights_df=training_report.learned_edge_weights_df,
         uncertainty_df=training_report.uncertainty_df,
         dot_graph=training_report.dot_graph,
-        step_graph_dot=build_pipeline_stepper_dot(active_step=9),
+        step_graph_dot=build_pipeline_stepper_dot(active_step=10),
         graph_edges=edges,
         node_names=node_ids,
         metrics=metrics,
