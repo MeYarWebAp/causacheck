@@ -95,11 +95,6 @@ set_runtime_llm_config(
 )
 
 st.title("causacheck")
-st.caption(
-    "Flow: (1) Extract variables -> (2) Check prior data-based academic studies -> "
-    "(3) Expand domain DAG -> (4) Match proxies & available-data DAG -> "
-    "(5) Train & tune Bayesian GNN epochs -> (6) Confirm training & run XAI + plain summary."
-)
 
 _SESSION_DEFAULTS = {
     "extraction_report": None,
