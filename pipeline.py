@@ -685,7 +685,7 @@ _BANNED_STANDALONE_LABELS = {
 
 
 def _clean_noun_phrase(raw_val: Any, fallback_phrase: str) -> str:
-    cleaned = re.sub(r"\s+", " ", str(raw_val or "")).strip(" \t\r\n\"\x27.,?!")
+    cleaned = re.sub(r"\s+", " ", str(raw_val or "")).strip(" \t\r\n\"'.,?!")
     if not cleaned or cleaned.lower() in _BANNED_STANDALONE_LABELS:
         return fallback_phrase
     return cleaned
@@ -2214,7 +2214,7 @@ def _predict_bayesian_gnn(
         aleatoric_var_samples.append(var_raw)
 
     mu_arr = np.stack(mu_samples, axis=0)
-    ale_var_arr = np.stack(aleatoric_var_samples, axis=0)
+    aleatoric_var_arr = np.stack(aleatoric_var_samples, axis=0)
 
     mean_pred = np.mean(mu_arr, axis=0)
     epistemic_var = np.var(mu_arr, axis=0)
