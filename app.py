@@ -34,7 +34,9 @@ extract_initial_variables = _pipe.extract_initial_variables
 search_prior_empirical_studies = _pipe.search_prior_empirical_studies
 expand_domain_variables = _pipe.expand_domain_variables
 discover_proxies_and_available_dag = _pipe.discover_proxies_and_available_dag
+recover_sparse_proxy_data = _pipe.recover_sparse_proxy_data
 train_bayesian_gnn_only = _pipe.train_bayesian_gnn_only
+diagnose_data_and_convergence = _pipe.diagnose_data_and_convergence
 run_interpretation_from_training = _pipe.run_interpretation_from_training
 get_last_llm_error = getattr(_pipe, "get_last_llm_error", lambda: None)
 set_runtime_llm_config = getattr(_pipe, "set_runtime_llm_config", lambda **_: None)
@@ -102,8 +104,10 @@ _SESSION_DEFAULTS = {
     "show_prior_results": False,
     "domain_report": None,
     "availability_report": None,
+    "data_recovery_report": None,
     "training_report": None,
     "training_run_count": 0,
+    "critic_report": None,
     "workflow_result": None,
     "active_question": "",
     "last_error": None,
@@ -119,8 +123,10 @@ def _reset_all_workflow_state() -> None:
     st.session_state["show_prior_results"] = False
     st.session_state["domain_report"] = None
     st.session_state["availability_report"] = None
+    st.session_state["data_recovery_report"] = None
     st.session_state["training_report"] = None
     st.session_state["training_run_count"] = 0
+    st.session_state["critic_report"] = None
     st.session_state["workflow_result"] = None
     st.session_state["active_question"] = ""
     st.session_state["last_error"] = None
@@ -158,8 +164,10 @@ if st.button("1. Extract Influencing & Depending Variables", type="primary", key
         st.session_state["show_prior_results"] = False
         st.session_state["domain_report"] = None
         st.session_state["availability_report"] = None
+        st.session_state["data_recovery_report"] = None
         st.session_state["training_report"] = None
         st.session_state["training_run_count"] = 0
+        st.session_state["critic_report"] = None
         st.session_state["workflow_result"] = None
         st.session_state["active_question"] = q_clean
         st.rerun()
@@ -323,7 +331,9 @@ if lit is not None and st.session_state["domain_report"] is None:
                     )
                 st.session_state["domain_report"] = dom_res
                 st.session_state["availability_report"] = None
+                st.session_state["data_recovery_report"] = None
                 st.session_state["training_report"] = None
+                st.session_state["critic_report"] = None
                 st.session_state["workflow_result"] = None
                 st.rerun()
             except Exception as exc:
@@ -376,7 +386,9 @@ if dom is not None and st.session_state["availability_report"] is None:
         if st.button("Back to Prior Studies", key="btn_back_to_lit"):
             st.session_state["domain_report"] = None
             st.session_state["availability_report"] = None
+            st.session_state["data_recovery_report"] = None
             st.session_state["training_report"] = None
+            st.session_state["critic_report"] = None
             st.session_state["workflow_result"] = None
             st.session_state["last_error"] = None
             st.rerun()
@@ -397,7 +409,9 @@ if dom is not None and st.session_state["availability_report"] is None:
 
                 avail = discover_proxies_and_available_dag(dom, progress_cb=_on_proxy_prog)
                 st.session_state["availability_report"] = avail
+                st.session_state["data_recovery_report"] = None
                 st.session_state["training_report"] = None
+                st.session_state["critic_report"] = None
                 st.session_state["workflow_result"] = None
                 status.update(label="Data & proxy check complete", state="complete", expanded=False)
                 st.rerun()
@@ -406,7 +420,7 @@ if dom is not None and st.session_state["availability_report"] is None:
                 st.exception(exc)
 
 # ---------------------------------------------------------------------------
-# Steps 4–8/10: Proxy Check + Repeatable Learned-Edge Training & Confirmation Gate
+# Steps 4–8/10: Proxy Check, Agentic Data Recovery, Repeatable Training & Critic
 # ---------------------------------------------------------------------------
 avail = st.session_state["availability_report"]
 if avail is not None and not isinstance(st.session_state["workflow_result"], WorkflowResult):
@@ -433,7 +447,9 @@ if avail is not None and not isinstance(st.session_state["workflow_result"], Wor
     with col_back2:
         if st.button("Back to Domain DAG", key="btn_back_to_dom"):
             st.session_state["availability_report"] = None
+            st.session_state["data_recovery_report"] = None
             st.session_state["training_report"] = None
+            st.session_state["critic_report"] = None
             st.session_state["workflow_result"] = None
             st.session_state["last_error"] = None
             st.rerun()
@@ -449,6 +465,26 @@ if avail is not None and not isinstance(st.session_state["workflow_result"], Wor
                 "Fewer than 2 variables have confirmed available real data, so the Bayesian Temporal GNN "
                 "cannot be trained on an available-data DAG."
             )
+            if st.button("Run Agentic Data Recovery (Widen Queries & Region)", key="btn_agentic_data_recovery"):
+                st.session_state["last_error"] = None
+                try:
+                    with st.spinner("Running bounded agentic data recovery across broader queries and regions..."):
+                        rec_rep = recover_sparse_proxy_data(avail, max_attempts=2)
+                    st.session_state["data_recovery_report"] = rec_rep
+                    st.session_state["availability_report"] = rec_rep.updated_availability
+                    st.session_state["training_report"] = None
+                    st.session_state["critic_report"] = None
+                    st.session_state["workflow_result"] = None
+                    st.rerun()
+                except Exception as exc:
+                    st.session_state["last_error"] = f"Data recovery failed: {type(exc).__name__}: {exc}"
+                    st.exception(exc)
+
+            rec_rep = st.session_state.get("data_recovery_report")
+            if rec_rep is not None:
+                st.info(rec_rep.summary_note)
+                for act in rec_rep.attempted_actions:
+                    st.write(f"- {act}")
         elif st.button(train_label, type="primary", key="btn_train_gnn_loop"):
             st.session_state["last_error"] = None
             try:
@@ -491,6 +527,7 @@ if avail is not None and not isinstance(st.session_state["workflow_result"], Wor
                 )
                 st.session_state["training_report"] = tr_report
                 st.session_state["training_run_count"] = next_run
+                st.session_state["critic_report"] = None
                 prog.progress(0.8)
                 status.update(
                     label=f"Training Run #{next_run} complete ({tr_report.epochs} epochs) — review learned weights & errors",
@@ -501,6 +538,10 @@ if avail is not None and not isinstance(st.session_state["workflow_result"], Wor
             except Exception as exc:
                 st.session_state["last_error"] = f"Training failed: {type(exc).__name__}: {exc}"
                 st.exception(exc)
+
+    rec_rep_done = st.session_state.get("data_recovery_report")
+    if can_train and rec_rep_done is not None:
+        st.success(rec_rep_done.summary_note)
 
     tr = st.session_state["training_report"]
     if isinstance(tr, GNNTrainingReport):
@@ -535,6 +576,45 @@ if avail is not None and not isinstance(st.session_state["workflow_result"], Wor
                 st.line_chart(
                     tr.epoch_history_df.set_index("Epoch")[["Epistemic Std", "Aleatoric Std"]]
                 )
+
+        st.markdown("### Agentic Data & Convergence Critic")
+        critic_col1, critic_col2 = st.columns([1, 2])
+        with critic_col1:
+            run_critic_btn = st.button(
+                "Diagnose Convergence & Sample Regime",
+                key=f"btn_critic_diag_{tr.run_count}",
+            )
+            run_recover_btn = st.button(
+                "Run Bounded Recovery Retry",
+                key=f"btn_critic_recover_{tr.run_count}",
+            )
+
+        if run_critic_btn or run_recover_btn:
+            st.session_state["last_error"] = None
+            try:
+                with st.spinner("Running agentic convergence & sample-regime check..."):
+                    diag_rep = diagnose_data_and_convergence(
+                        tr, run_bounded_recovery=bool(run_recover_btn)
+                    )
+                st.session_state["critic_report"] = diag_rep
+                if diag_rep.improved_training is not None:
+                    st.session_state["training_report"] = diag_rep.improved_training
+                    st.session_state["training_run_count"] = diag_rep.improved_training.run_count
+                    st.rerun()
+            except Exception as exc:
+                st.session_state["last_error"] = f"Critic diagnostic failed: {type(exc).__name__}: {exc}"
+                st.exception(exc)
+
+        critic_rep = st.session_state.get("critic_report")
+        if critic_rep is not None:
+            with critic_col2:
+                st.info(critic_rep.diagnosis_summary)
+                if critic_rep.regime_flags:
+                    st.write("**Detected Regimes:** " + ", ".join(f"`{f}`" for f in critic_rep.regime_flags))
+                for act in critic_rep.recommended_actions:
+                    st.write(f"- {act}")
+                if critic_rep.comparison_note:
+                    st.caption(critic_rep.comparison_note)
 
         if st.button(
             f"Confirm Training Run #{tr.run_count} & Run Interpretation (Steps 9–10: SHAP, Graph Explainer & Summary)",
