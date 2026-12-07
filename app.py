@@ -250,18 +250,19 @@ if ext is not None and lit is None and st.session_state["domain_report"] is None
 if lit is not None and st.session_state["domain_report"] is None:
     st.divider()
     st.subheader("Step 2/10 — Prior Data-Based Academic Studies")
-    st.caption(lit.source_note)
+    st.caption(getattr(lit, "source_note", ""))
 
-    emp_count = len(lit.empirical_papers)
+    emp_count = len(getattr(lit, "empirical_papers", []) or [])
     if emp_count > 0:
         st.info(
             f"Found **{emp_count}** academic study/studies with empirical data signals for "
             f"**{lit.influencing_variable}** -> **{lit.depending_variable}**."
         )
-        if lit.prior_data_sources:
+        prior_srcs = getattr(lit, "prior_data_sources", []) or []
+        if prior_srcs:
             st.write(
                 "**Data Sources Referenced in Prior Empirical Studies:** "
-                + ", ".join(f"`{src}`" for src in lit.prior_data_sources)
+                + ", ".join(f"`{src}`" for src in prior_srcs)
             )
         view_prior = st.checkbox(
             "Yes, show the results and findings from existing data-based studies",
@@ -272,11 +273,12 @@ if lit is not None and st.session_state["domain_report"] is None:
 
         if view_prior:
             st.markdown("### Existing Empirical Findings Summary (RAG-Grounded)")
-            st.markdown(lit.synthesis_text)
+            st.markdown(getattr(lit, "synthesis_text", ""))
             for idx, p in enumerate(lit.empirical_papers, start=1):
                 yr_str = str(p.year) if p.year else "n.d."
                 sig_str = ", ".join(p.data_signals) if p.data_signals else "empirical study"
-                src_str = ", ".join(p.detected_sources) if p.detected_sources else "None explicitly named"
+                det_srcs = getattr(p, "detected_sources", []) or []
+                src_str = ", ".join(det_srcs) if det_srcs else "None explicitly named"
                 with st.expander(f"{idx}. {p.title} ({yr_str}) — Citations: {p.citations}"):
                     st.write(f"**Authors:** {p.authors} | **Venue:** {p.venue}")
                     st.write(f"**Empirical Data Signals:** `{sig_str}`")
@@ -286,7 +288,7 @@ if lit is not None and st.session_state["domain_report"] is None:
                     if p.url:
                         st.markdown(f"[Open Study Link]({p.url})")
     else:
-        st.info(lit.synthesis_text)
+        st.info(getattr(lit, "synthesis_text", ""))
 
     st.markdown("### Proceed With Our Own Empirical Research?")
     st.write(
@@ -309,14 +311,15 @@ if lit is not None and st.session_state["domain_report"] is None:
             st.session_state["last_error"] = None
             try:
                 active_ext = st.session_state["extraction_report"] or extract_initial_variables(lit.question)
-                if lit.prior_data_sources:
-                    active_ext.claim["prior_study_sources"] = list(lit.prior_data_sources)
+                prior_srcs = getattr(lit, "prior_data_sources", []) or []
+                if prior_srcs:
+                    active_ext.claim["prior_study_sources"] = list(prior_srcs)
                 with st.spinner("Expanding domain variables and building domain DAG..."):
                     dom_res = expand_domain_variables(
                         active_ext,
                         confirmed_influencing=lit.influencing_variable,
                         confirmed_depending=lit.depending_variable,
-                        prior_data_sources=lit.prior_data_sources,
+                        prior_data_sources=prior_srcs,
                     )
                 st.session_state["domain_report"] = dom_res
                 st.session_state["availability_report"] = None
