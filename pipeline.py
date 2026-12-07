@@ -91,6 +91,16 @@ class ProxyAvailabilityReport:
 
 
 @dataclass
+class AgenticDataRecoveryReport:
+    triggered: bool
+    attempted_actions: list[str]
+    recovered_variables: list[str]
+    still_missing_variables: list[str]
+    summary_note: str
+    updated_availability: ProxyAvailabilityReport
+
+
+@dataclass
 class GNNTrainingReport:
     avail_report: ProxyAvailabilityReport
     sub_ts: pd.DataFrame
@@ -106,6 +116,16 @@ class GNNTrainingReport:
     uncertainty_df: pd.DataFrame
     model_state: dict[str, Any]
     run_count: int = 1
+
+
+@dataclass
+class AgenticDiagnosticReport:
+    regime_flags: list[str]
+    diagnosis_summary: str
+    recommended_actions: list[str]
+    improved_training: GNNTrainingReport | None = None
+    comparison_note: str = ""
+    llm_used: bool = False
 
 
 @dataclass
@@ -1555,7 +1575,7 @@ Respond strictly with valid JSON matching this structure:
 
 
 # ---------------------------------------------------------------------------
-# Steps 4–5/10: Multi-Candidate Concept Search, RAG Ranking & Data Alignment
+# Steps 4–5/10: Multi-Candidate Concept Search, RAG Ranking, Alignment & Recovery
 # ---------------------------------------------------------------------------
 _SEED_INDICATORS: list[dict[str, str]] = [
     {"source": "World Bank", "id": "SP.URB.TOTL.IN.ZS", "title": "Urban population (% of total population)", "unit": "%"},
@@ -2306,8 +2326,112 @@ def discover_proxies_and_available_dag(
     )
 
 
+def recover_sparse_proxy_data(
+    avail_report: ProxyAvailabilityReport,
+    max_attempts: int = 2,
+) -> AgenticDataRecoveryReport:
+    """Bounded agentic recovery when < 2 variables have confirmed real time series."""
+    current_avail = avail_report
+    actions_taken: list[str] = []
+    missing_before = [
+        str(s.get("label") or s.get("id") or "")
+        for s in current_avail.all_node_specs
+        if not bool(s.get("is_real"))
+    ]
+
+    if len(current_avail.available_node_specs) >= 2:
+        avail_names = [str(s.get("label") or s.get("id")) for s in current_avail.available_node_specs]
+        return AgenticDataRecoveryReport(
+            triggered=False,
+            attempted_actions=[],
+            recovered_variables=[],
+            still_missing_variables=missing_before,
+            summary_note=(
+                f"Data recovery not needed: {len(avail_names)} variables already have confirmed series "
+                f"({', '.join(avail_names)})."
+            ),
+            updated_availability=current_avail,
+        )
+
+    working_domain = DomainExpansionReport(
+        question=current_avail.question,
+        claim=dict(current_avail.claim),
+        influencing_variable=current_avail.domain_expansion.influencing_variable,
+        depending_variable=current_avail.domain_expansion.depending_variable,
+        domain_variables=[dict(s) for s in current_avail.all_node_specs],
+        domain_dag_edges=list(current_avail.domain_expansion.domain_dag_edges),
+        domain_dag_dot=current_avail.domain_expansion.domain_dag_dot,
+        llm_used=current_avail.llm_used,
+    )
+
+    budget = max(1, min(int(max_attempts), 3))
+    for attempt in range(1, budget + 1):
+        if len(current_avail.available_node_specs) >= 2:
+            break
+
+        cur_region = str(working_domain.claim.get("region") or "WLD").strip().upper()
+        cur_terms = [
+            str(t).strip()
+            for t in (working_domain.claim.get("search_terms") or [])
+            if str(t).strip()
+        ]
+
+        if attempt == 1:
+            broad_terms: list[str] = []
+            for spec in working_domain.domain_variables:
+                if not bool(spec.get("is_real")):
+                    lbl = str(spec.get("label") or "")
+                    for q in _expanded_queries_for_label(lbl, working_domain.claim):
+                        broad_terms.append(q)
+                    broad_terms.extend(_extract_keywords(lbl)[:3])
+            working_domain.claim["search_terms"] = list(dict.fromkeys(cur_terms + broad_terms))[:12]
+            action_desc = f"Attempt {attempt}: Expanded concept & keyword search terms for missing variables"
+        else:
+            if cur_region not in ("", "WLD", "GLOBAL"):
+                working_domain.claim["region"] = "WLD"
+                action_desc = f"Attempt {attempt}: Widened region from '{cur_region}' to 'WLD' global series"
+            else:
+                extra_fallbacks = [
+                    "population", "economic growth", "employment", "education", "health", "inflation"
+                ]
+                working_domain.claim["search_terms"] = list(dict.fromkeys(cur_terms + extra_fallbacks))[:14]
+                action_desc = f"Attempt {attempt}: Added broad macro/demographic fallback terms on 'WLD'"
+
+        actions_taken.append(action_desc)
+        current_avail = discover_proxies_and_available_dag(working_domain)
+
+    after_specs = {
+        str(s.get("label") or s.get("id")): bool(s.get("is_real"))
+        for s in current_avail.all_node_specs
+    }
+    recovered = [name for name in missing_before if after_specs.get(name, False)]
+    still_missing = [name for name, ok in after_specs.items() if not ok]
+    avail_after = [str(s.get("label") or s.get("id")) for s in current_avail.available_node_specs]
+
+    if len(avail_after) >= 2:
+        summary_note = (
+            f"Agentic recovery succeeded ({len(avail_after)} variables available: {', '.join(avail_after)}). "
+            + (f"Recovered: {', '.join(recovered)}." if recovered else "")
+        ).strip()
+    else:
+        summary_note = (
+            f"Agentic recovery ran {len(actions_taken)} bounded step(s); only {len(avail_after)} variable(s) "
+            f"have sufficient series observations ({', '.join(avail_after) if avail_after else 'none'}). "
+            f"Still missing: {', '.join(still_missing) if still_missing else 'none'}."
+        )
+
+    return AgenticDataRecoveryReport(
+        triggered=True,
+        attempted_actions=actions_taken,
+        recovered_variables=recovered,
+        still_missing_variables=still_missing,
+        summary_note=summary_note,
+        updated_availability=current_avail,
+    )
+
+
 # ---------------------------------------------------------------------------
-# Steps 6–10/10: Diagnostics, Learned-Edge Bayesian GNN, Confirmation, XAI & Translation
+# Steps 6–10/10: Diagnostics, Learned-Edge Bayesian GNN, Critic, XAI & Translation
 # ---------------------------------------------------------------------------
 def compute_alignment_diagnostics(
     df: pd.DataFrame, node_specs: list[dict[str, Any]]
@@ -2948,6 +3072,124 @@ def train_bayesian_gnn_only(
         uncertainty_df=uncertainty_df,
         model_state=model_state,
         run_count=int(run_count),
+    )
+
+
+def diagnose_data_and_convergence(
+    training_report: GNNTrainingReport,
+    run_bounded_recovery: bool = False,
+) -> AgenticDiagnosticReport:
+    """Agentic critic that diagnoses small-sample/convergence issues and optionally runs 1 bounded retry."""
+    metrics = training_report.metrics or {}
+    hist_df = training_report.epoch_history_df
+    avail = training_report.avail_report
+
+    n_rows = int(metrics.get("aligned_samples") or 0)
+    n_train = int(metrics.get("train_samples") or 0)
+    n_test = int(metrics.get("test_samples") or 0)
+    n_nodes = max(1, int(metrics.get("n_nodes") or len(training_report.node_ids) or 1))
+    lag = int(metrics.get("seq_len") or 1)
+    feat_dim = n_nodes * (lag + 3)
+
+    regime_flags: list[str] = []
+    actions: list[str] = []
+
+    if n_rows < 45 or n_train < 25:
+        regime_flags.append(f"Small Sample Regime ({n_rows} rows, {n_train} train / {n_test} test windows)")
+        actions.append(
+            "With ~20–28 training windows and a 5–7 window test split, test error and 95% coverage are sensitive to single-year shifts; treat point estimates alongside uncertainty."
+        )
+    if feat_dim >= max(1, n_train):
+        regime_flags.append(f"Wide Feature Space ({feat_dim} features vs. {n_train} train windows)")
+        actions.append(
+            "Keep a compact DAG (core influencing, mediator/confounder, and depending variables) to reduce overfitting."
+        )
+
+    stalled_or_drifted = False
+    if hist_df is not None and not hist_df.empty and len(hist_df) >= 3:
+        tr_vals = pd.to_numeric(hist_df["Train RMSE"], errors="coerce").dropna().to_numpy(dtype=float)
+        va_vals = pd.to_numeric(hist_df["Test RMSE"], errors="coerce").dropna().to_numpy(dtype=float)
+        if len(tr_vals) >= 3:
+            first_tr, min_tr, last_tr = float(tr_vals[0]), float(np.min(tr_vals)), float(tr_vals[-1])
+            if last_tr > min_tr * 1.05 or abs(last_tr - first_tr) < 1e-4:
+                stalled_or_drifted = True
+                regime_flags.append("Train RMSE Plateau / Post-Init Drift")
+                actions.append(
+                    "Adjust epochs or run a bounded retry with higher Monte Carlo samples to stabilize posterior estimates."
+                )
+        if len(va_vals) >= 3 and float(va_vals[-1]) > float(np.min(va_vals)) * 1.15:
+            regime_flags.append("Late-Epoch Test RMSE Rise")
+            actions.append("Stop earlier or use fewer epochs so noisy later steps do not overfit.")
+
+    cov = float(metrics.get("coverage_95_pct") or 0.0)
+    if cov < 75.0 or cov > 99.5:
+        regime_flags.append(f"Interval Calibration Skew ({cov:.1f}% 95% coverage)")
+        actions.append("Increase MC samples or inspect high-variance/noisy proxy series.")
+
+    if not regime_flags:
+        regime_flags.append("Healthy Convergence & Sample Balance")
+        actions.append("Current run shows steady training/test behavior; proceed to confirmation or test another seed/epoch count.")
+
+    fallback_summary = (
+        f"Critic inspected Run #{training_report.run_count} ({n_rows} aligned rows, {n_train} train / {n_test} test windows, "
+        f"Test RMSE={metrics.get('test_rmse')}, Epistemic Std={metrics.get('epistemic_std')}, "
+        f"Aleatoric Std={metrics.get('aleatoric_std')}). Flags: {'; '.join(regime_flags)}."
+    )
+
+    llm_used = False
+    diagnosis_summary = fallback_summary
+    prompt = (
+        "You are a concise statistical & Bayesian GNN diagnostic agent. "
+        "Given the training diagnostics below, write 2 short sentences explaining why errors may stay elevated on small "
+        "time-series datasets (~30-40 rows) and what concrete adjustment to try next. Do not invent numbers.\n\n"
+        f"Metrics: {json.dumps(metrics)}\n"
+        f"Flags: {regime_flags}\n"
+        f"Recommended actions: {actions}"
+    )
+    llm_txt, ok = _call_llm_text(prompt, max_output_tokens=350)
+    if ok and llm_txt:
+        diagnosis_summary = llm_txt.strip()
+        llm_used = True
+
+    improved_tr: GNNTrainingReport | None = None
+    comparison_note = ""
+
+    if run_bounded_recovery and len(avail.available_node_specs) >= 2:
+        boosted_epochs = min(
+            400,
+            max(int(training_report.epochs), 180 if stalled_or_drifted else int(training_report.epochs)),
+        )
+        cand_tr = train_bayesian_gnn_only(
+            avail_report=avail,
+            epochs=boosted_epochs,
+            mc_samples=max(60, int(training_report.mc_samples)),
+            seed=1000 + int(training_report.run_count) * 17,
+            run_count=int(training_report.run_count) + 1,
+        )
+        old_rmse = float(metrics.get("test_rmse") or np.inf)
+        new_rmse = float(cand_tr.metrics.get("test_rmse") or np.inf)
+        old_mae = float(metrics.get("test_mae") or np.inf)
+        new_mae = float(cand_tr.metrics.get("test_mae") or np.inf)
+
+        if (new_rmse, new_mae) <= (old_rmse, old_mae):
+            improved_tr = cand_tr
+            comparison_note = (
+                f"Bounded recovery improved Test RMSE from {old_rmse} -> {new_rmse} and MAE from {old_mae} -> {new_mae} "
+                f"({boosted_epochs} epochs, {cand_tr.metrics.get('mc_samples')} MC samples)."
+            )
+        else:
+            comparison_note = (
+                f"Bounded recovery ({boosted_epochs} epochs) did not beat current Test RMSE {old_rmse} "
+                f"(got {new_rmse}); keeping Run #{training_report.run_count}."
+            )
+
+    return AgenticDiagnosticReport(
+        regime_flags=regime_flags,
+        diagnosis_summary=diagnosis_summary,
+        recommended_actions=actions,
+        improved_training=improved_tr,
+        comparison_note=comparison_note,
+        llm_used=llm_used,
     )
 
 
