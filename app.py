@@ -27,17 +27,19 @@ def _load_pipeline_module():
 
 
 _pipe = _load_pipeline_module()
-WorkflowResult = _pipe.WorkflowResult
-GNNTrainingReport = _pipe.GNNTrainingReport
-build_pipeline_stepper_dot = _pipe.build_pipeline_stepper_dot
-extract_initial_variables = _pipe.extract_initial_variables
-search_prior_empirical_studies = _pipe.search_prior_empirical_studies
-expand_domain_variables = _pipe.expand_domain_variables
-discover_proxies_and_available_dag = _pipe.discover_proxies_and_available_dag
-recover_sparse_proxy_data = _pipe.recover_sparse_proxy_data
-train_bayesian_gnn_only = _pipe.train_bayesian_gnn_only
-diagnose_data_and_convergence = _pipe.diagnose_data_and_convergence
-run_interpretation_from_training = _pipe.run_interpretation_from_training
+WorkflowResult = getattr(_pipe, "WorkflowResult", dict)
+GNNTrainingReport = getattr(_pipe, "GNNTrainingReport", dict)
+build_pipeline_stepper_dot = getattr(
+    _pipe, "build_pipeline_stepper_dot", lambda active_step=1: "digraph G { A -> B; }"
+)
+extract_initial_variables = getattr(_pipe, "extract_initial_variables", None)
+search_prior_empirical_studies = getattr(_pipe, "search_prior_empirical_studies", None)
+expand_domain_variables = getattr(_pipe, "expand_domain_variables", None)
+discover_proxies_and_available_dag = getattr(_pipe, "discover_proxies_and_available_dag", None)
+recover_sparse_proxy_data = getattr(_pipe, "recover_sparse_proxy_data", None)
+train_bayesian_gnn_only = getattr(_pipe, "train_bayesian_gnn_only", None)
+diagnose_data_and_convergence = getattr(_pipe, "diagnose_data_and_convergence", None)
+run_interpretation_from_training = getattr(_pipe, "run_interpretation_from_training", None)
 get_last_llm_error = getattr(_pipe, "get_last_llm_error", lambda: None)
 set_runtime_llm_config = getattr(_pipe, "set_runtime_llm_config", lambda **_: None)
 clear_llm_caches = getattr(_pipe, "clear_llm_caches", lambda: None)
@@ -154,6 +156,9 @@ if st.button("1. Extract Influencing & Depending Variables", type="primary", key
     q_clean = question.strip()
     if not q_clean:
         st.warning("Please enter a question first.")
+        st.stop()
+    if not callable(extract_initial_variables):
+        st.error("`extract_initial_variables` is unavailable in `pipeline.py`.")
         st.stop()
     st.session_state["last_error"] = None
     try:
@@ -467,26 +472,32 @@ if avail is not None and not isinstance(st.session_state["workflow_result"], Wor
             )
             if st.button("Run Agentic Data Recovery (Widen Queries & Region)", key="btn_agentic_data_recovery"):
                 st.session_state["last_error"] = None
-                try:
-                    with st.spinner("Running bounded agentic data recovery across broader queries and regions..."):
-                        rec_rep = recover_sparse_proxy_data(avail, max_attempts=2)
-                    st.session_state["data_recovery_report"] = rec_rep
-                    st.session_state["availability_report"] = rec_rep.updated_availability
-                    st.session_state["training_report"] = None
-                    st.session_state["critic_report"] = None
-                    st.session_state["workflow_result"] = None
-                    st.rerun()
-                except Exception as exc:
-                    st.session_state["last_error"] = f"Data recovery failed: {type(exc).__name__}: {exc}"
-                    st.exception(exc)
+                if callable(recover_sparse_proxy_data):
+                    try:
+                        with st.spinner("Running bounded agentic data recovery across broader queries and regions..."):
+                            rec_rep = recover_sparse_proxy_data(avail, max_attempts=2)
+                        st.session_state["data_recovery_report"] = rec_rep
+                        st.session_state["availability_report"] = rec_rep.updated_availability
+                        st.session_state["training_report"] = None
+                        st.session_state["critic_report"] = None
+                        st.session_state["workflow_result"] = None
+                        st.rerun()
+                    except Exception as exc:
+                        st.session_state["last_error"] = f"Data recovery failed: {type(exc).__name__}: {exc}"
+                        st.exception(exc)
+                else:
+                    st.error("`recover_sparse_proxy_data` is missing from `pipeline.py`. Update `pipeline.py` and redeploy.")
 
             rec_rep = st.session_state.get("data_recovery_report")
             if rec_rep is not None:
-                st.info(rec_rep.summary_note)
-                for act in rec_rep.attempted_actions:
+                st.info(getattr(rec_rep, "summary_note", str(rec_rep)))
+                for act in getattr(rec_rep, "attempted_actions", []) or []:
                     st.write(f"- {act}")
         elif st.button(train_label, type="primary", key="btn_train_gnn_loop"):
             st.session_state["last_error"] = None
+            if not callable(train_bayesian_gnn_only):
+                st.error("`train_bayesian_gnn_only` is missing from `pipeline.py`.")
+                st.stop()
             try:
                 next_run = int(st.session_state["training_run_count"]) + 1
                 prog = st.progress(6 / 10.0)
@@ -541,7 +552,7 @@ if avail is not None and not isinstance(st.session_state["workflow_result"], Wor
 
     rec_rep_done = st.session_state.get("data_recovery_report")
     if can_train and rec_rep_done is not None:
-        st.success(rec_rep_done.summary_note)
+        st.success(getattr(rec_rep_done, "summary_note", str(rec_rep_done)))
 
     tr = st.session_state["training_report"]
     if isinstance(tr, GNNTrainingReport):
@@ -591,19 +602,22 @@ if avail is not None and not isinstance(st.session_state["workflow_result"], Wor
 
         if run_critic_btn or run_recover_btn:
             st.session_state["last_error"] = None
-            try:
-                with st.spinner("Running agentic convergence & sample-regime check..."):
-                    diag_rep = diagnose_data_and_convergence(
-                        tr, run_bounded_recovery=bool(run_recover_btn)
-                    )
-                st.session_state["critic_report"] = diag_rep
-                if diag_rep.improved_training is not None:
-                    st.session_state["training_report"] = diag_rep.improved_training
-                    st.session_state["training_run_count"] = diag_rep.improved_training.run_count
-                    st.rerun()
-            except Exception as exc:
-                st.session_state["last_error"] = f"Critic diagnostic failed: {type(exc).__name__}: {exc}"
-                st.exception(exc)
+            if callable(diagnose_data_and_convergence):
+                try:
+                    with st.spinner("Running agentic convergence & sample-regime check..."):
+                        diag_rep = diagnose_data_and_convergence(
+                            tr, run_bounded_recovery=bool(run_recover_btn)
+                        )
+                    st.session_state["critic_report"] = diag_rep
+                    if diag_rep.improved_training is not None:
+                        st.session_state["training_report"] = diag_rep.improved_training
+                        st.session_state["training_run_count"] = diag_rep.improved_training.run_count
+                        st.rerun()
+                except Exception as exc:
+                    st.session_state["last_error"] = f"Critic diagnostic failed: {type(exc).__name__}: {exc}"
+                    st.exception(exc)
+            else:
+                st.error("`diagnose_data_and_convergence` is missing from `pipeline.py`.")
 
         critic_rep = st.session_state.get("critic_report")
         if critic_rep is not None:
@@ -622,6 +636,9 @@ if avail is not None and not isinstance(st.session_state["workflow_result"], Wor
             key="btn_confirm_training_interpret",
         ):
             st.session_state["last_error"] = None
+            if not callable(run_interpretation_from_training):
+                st.error("`run_interpretation_from_training` is missing from `pipeline.py`.")
+                st.stop()
             try:
                 prog = st.progress(0.85)
                 status = st.status("Running XAI attribution & plain-language interpretation...", expanded=True)
