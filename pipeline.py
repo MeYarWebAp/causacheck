@@ -39,9 +39,9 @@ class LiteraturePaperRecord:
     url: str
     has_empirical_data: bool
     data_signals: list[str]
-    detected_sources: list[str]
-    abstract_excerpt: str
-    finding_summary: str
+    detected_sources: list[str] = field(default_factory=list)
+    abstract_excerpt: str = ""
+    finding_summary: str = ""
 
 
 @dataclass
@@ -52,10 +52,10 @@ class LiteratureReviewReport:
     region: str
     papers: list[LiteraturePaperRecord]
     empirical_papers: list[LiteraturePaperRecord]
-    prior_data_sources: list[str]
-    synthesis_text: str
-    llm_used: bool
-    source_note: str
+    prior_data_sources: list[str] = field(default_factory=list)
+    synthesis_text: str = ""
+    llm_used: bool = False
+    source_note: str = ""
 
 
 @dataclass
@@ -1261,10 +1261,11 @@ def search_prior_empirical_studies(
         raw_by_title = {str(p.get("title") or ""): p for p in raw_papers}
         for idx, pr in enumerate(empirical_papers):
             full_abs = str((raw_by_title.get(pr.title) or {}).get("abstract") or pr.abstract_excerpt)
+            det_srcs = getattr(pr, "detected_sources", []) or []
             full_doc = (
                 f"Title: {pr.title}. Authors: {pr.authors}. Year: {pr.year or 'n.d.'}. "
                 f"Venue: {pr.venue}. Signals: {', '.join(pr.data_signals)}. "
-                f"Sources: {', '.join(pr.detected_sources)}. Abstract: {full_abs}"
+                f"Sources: {', '.join(det_srcs)}. Abstract: {full_abs}"
             )
             for c_i, piece in enumerate(_chunk_text_words(full_doc, chunk_size=70, overlap=15)):
                 rag_chunks.append(
