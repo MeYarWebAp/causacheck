@@ -3095,7 +3095,9 @@ def diagnose_data_and_convergence(
     actions: list[str] = []
 
     if n_rows < 45 or n_train < 25:
-        regime_flags.append(f"Small Sample Regime ({n_rows} rows, {n_train} train / {n_test} test windows)")
+        regime_flags.append(
+            f"Small Sample Regime ({n_rows} rows, {n_train} train / {n_test} test windows)"
+        )
         actions.append(
             "With ~20–28 training windows and a 5–7 window test split, test error and 95% coverage are sensitive to single-year shifts; treat point estimates alongside uncertainty."
         )
@@ -3128,7 +3130,9 @@ def diagnose_data_and_convergence(
 
     if not regime_flags:
         regime_flags.append("Healthy Convergence & Sample Balance")
-        actions.append("Current run shows steady training/test behavior; proceed to confirmation or test another seed/epoch count.")
+        actions.append(
+            "Current run shows steady training/test behavior; proceed to confirmation or test another seed/epoch count."
+        )
 
     fallback_summary = (
         f"Critic inspected Run #{training_report.run_count} ({n_rows} aligned rows, {n_train} train / {n_test} test windows, "
