@@ -84,9 +84,9 @@ with st.sidebar:
         step=20,
         key="gnn_epochs_slider",
     )
-    if st.button("Clear LLM Cache", key="btn_clear_llm_cache"):
+    if st.button("Clear LLM & RAG Cache", key="btn_clear_llm_cache"):
         clear_llm_caches()
-        st.success("Cleared cached LLM outputs.")
+        st.success("Cleared cached LLM outputs and RAG indexes.")
 
 set_runtime_llm_config(
     provider=provider_choice,
@@ -258,6 +258,11 @@ if lit is not None and st.session_state["domain_report"] is None:
             f"Found **{emp_count}** academic study/studies with empirical data signals for "
             f"**{lit.influencing_variable}** -> **{lit.depending_variable}**."
         )
+        if lit.prior_data_sources:
+            st.write(
+                "**Data Sources Referenced in Prior Empirical Studies:** "
+                + ", ".join(f"`{src}`" for src in lit.prior_data_sources)
+            )
         view_prior = st.checkbox(
             "Yes, show the results and findings from existing data-based studies",
             value=bool(st.session_state["show_prior_results"]),
@@ -266,14 +271,16 @@ if lit is not None and st.session_state["domain_report"] is None:
         st.session_state["show_prior_results"] = view_prior
 
         if view_prior:
-            st.markdown("### Existing Empirical Findings Summary")
+            st.markdown("### Existing Empirical Findings Summary (RAG-Grounded)")
             st.markdown(lit.synthesis_text)
             for idx, p in enumerate(lit.empirical_papers, start=1):
                 yr_str = str(p.year) if p.year else "n.d."
                 sig_str = ", ".join(p.data_signals) if p.data_signals else "empirical study"
+                src_str = ", ".join(p.detected_sources) if p.detected_sources else "None explicitly named"
                 with st.expander(f"{idx}. {p.title} ({yr_str}) — Citations: {p.citations}"):
                     st.write(f"**Authors:** {p.authors} | **Venue:** {p.venue}")
                     st.write(f"**Empirical Data Signals:** `{sig_str}`")
+                    st.write(f"**Detected Data Sources:** `{src_str}`")
                     st.write(f"**Takeaway:** {p.finding_summary}")
                     st.write(f"**Abstract Excerpt:** {p.abstract_excerpt}")
                     if p.url:
@@ -284,7 +291,8 @@ if lit is not None and st.session_state["domain_report"] is None:
     st.markdown("### Proceed With Our Own Empirical Research?")
     st.write(
         "Would you like to run **our own research** starting from domain variable expansion, "
-        "metadata proxy matching, and learned-edge Bayesian Temporal GNN training?"
+        "RAG + metadata proxy matching (prioritizing sources from prior studies when available), "
+        "and learned-edge Bayesian Temporal GNN training?"
     )
     col_l_back, col_l_own = st.columns([1, 3])
     with col_l_back:
@@ -301,11 +309,14 @@ if lit is not None and st.session_state["domain_report"] is None:
             st.session_state["last_error"] = None
             try:
                 active_ext = st.session_state["extraction_report"] or extract_initial_variables(lit.question)
+                if lit.prior_data_sources:
+                    active_ext.claim["prior_study_sources"] = list(lit.prior_data_sources)
                 with st.spinner("Expanding domain variables and building domain DAG..."):
                     dom_res = expand_domain_variables(
                         active_ext,
                         confirmed_influencing=lit.influencing_variable,
                         confirmed_depending=lit.depending_variable,
+                        prior_data_sources=lit.prior_data_sources,
                     )
                 st.session_state["domain_report"] = dom_res
                 st.session_state["availability_report"] = None
@@ -332,6 +343,12 @@ if dom is not None and st.session_state["availability_report"] is None:
         f"**Confirmed Influencing Variable:** {dom.influencing_variable} | "
         f"**Confirmed Depending Variable:** {dom.depending_variable}"
     )
+    prior_claim_srcs = dom.claim.get("prior_study_sources") or []
+    if prior_claim_srcs:
+        st.caption(
+            "Prior-study data sources carried forward for proxy prioritization: "
+            + ", ".join(f"`{s}`" for s in prior_claim_srcs)
+        )
 
     if dom.domain_variables:
         st.markdown("**Domain Variables Identified for This Relationship:**")
@@ -369,7 +386,7 @@ if dom is not None and st.session_state["availability_report"] is None:
             st.session_state["last_error"] = None
             try:
                 prog = st.progress(0.35)
-                status = st.status("Searching data sources & matching metadata proxies...", expanded=True)
+                status = st.status("Searching data sources & matching metadata proxies via RAG...", expanded=True)
 
                 def _on_proxy_prog(step_num: int, msg: str) -> None:
                     prog.progress(min(max(step_num / 10.0, 0.0), 1.0))
